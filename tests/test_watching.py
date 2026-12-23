@@ -283,7 +283,8 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(FakeObserver.instances), 1)  # a new name does not reconnect
             other.delete(3)
             await until(lambda: not hub.accounts())
-            self.assertTrue(FakeClient.instances[0].closed)
+            # The account leaves the list first; its connection is closed right after.
+            await until(lambda: FakeClient.instances[0].closed)
             other.close()
             await hub.close()
 
