@@ -13,7 +13,7 @@ docker exec -it now now add
 ```
 
 The first command starts it, the second connects your Spotify (it explains where to find the `sp_dc` cookie it asks
-for). Then open http://localhost:8080. The image runs on amd64 and 64-bit ARM.
+for). Then open http://localhost:8080. The image is built for amd64 and 64-bit ARM.
 
 With your own domain and HTTPS, or public from home through a Cloudflare Tunnel: [compose.yaml](compose.yaml) has both,
 and the [setup guide](https://now-spotify.robyrew.com/setup/) writes its `.env` for you.
