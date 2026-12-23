@@ -1,5 +1,9 @@
 import { gsap } from 'gsap';
 
+// By default GSAP slows its clock when frames are rare. In a tab that comes back from the background the needle would
+// then lag behind the song, so it follows real time instead.
+gsap.ticker.lagSmoothing(0);
+
 // Geometry of components/Turntable.astro: the arm's angle that puts the needle on a radius (law of cosines between
 // the pivot, the record's centre and the needle).
 const PIVOT = { x: 352, y: 58 };
