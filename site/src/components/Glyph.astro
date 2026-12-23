@@ -1,0 +1,15 @@
+---
+/** The player's symbols, which @robyrew/ui has no icons for. */
+const paths = {
+  play: '<path d="M8 5.2v13.6a.8.8 0 0 0 1.2.7l11-6.8a.8.8 0 0 0 0-1.4l-11-6.8a.8.8 0 0 0-1.2.7Z" fill="currentColor"/>',
+  pause: '<rect x="6.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/><rect x="13.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/>',
+  previous: '<path d="M18.5 6.2v11.6a.7.7 0 0 1-1.1.6L8.6 12.6a.7.7 0 0 1 0-1.2l8.8-5.8a.7.7 0 0 1 1.1.6Z" fill="currentColor"/><rect x="5" y="5.5" width="2.2" height="13" rx="1" fill="currentColor"/>',
+  next: '<path d="M5.5 6.2v11.6c0 .6.6.9 1.1.6l8.8-5.8a.7.7 0 0 0 0-1.2L6.6 5.6a.7.7 0 0 0-1.1.6Z" fill="currentColor"/><rect x="16.8" y="5.5" width="2.2" height="13" rx="1" fill="currentColor"/>',
+  shuffle: '<path d="M4 7h3.2c1.6 0 3 .8 3.9 2.1l1.8 2.8A4.6 4.6 0 0 0 16.8 14H20M4 17h3.2c1.6 0 3-.8 3.9-2.1M13.4 9.1A4.6 4.6 0 0 1 16.8 7H20M17.5 4.5 20 7l-2.5 2.5M17.5 14.5 20 17l-2.5 2.5"/>',
+  repeat: '<path d="M4 12V9.5A2.5 2.5 0 0 1 6.500 7H19M16.500 4.500 19 7l-2.500 2.500M20 12v2.500a2.500 2.500 0 0 1-2.500 2.500H5M7.500 19.500 5 17l2.500-2.500"/>',
+  volume: '<path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500H4ZM15.500 9a4 4 0 0 1 0 6M18 6.500a7.500 7.500 0 0 1 0 11"/>',
+} as const;
+interface Props { name: keyof typeof paths; size?: number; class?: string }
+const { name, size = 22, class: cls } = Astro.props;
+---
+<svg class={cls} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={['shuffle', 'repeat', 'volume'].includes(name) ? 'currentColor' : 'none'} stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" set:html={paths[name]} />

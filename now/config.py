@@ -1,103 +1,151 @@
-"""Settings, read once from the environment at start-up."""
+"""Settings. Every variable is optional: without any, the service runs read-only on port 8080.
+
+There are two modes, and the variables decide which:
+- read-only (the default): no login exists, so there is no admin page and no player control. Spotify accounts are
+  added on the server, with `now add` or SPOTIFY_SP_DC.
+- login: an admin password (ADMIN_PASSWORD, or `now password`) or an OpenID Connect provider (OIDC_*) is set. That
+  adds /admin and the player API.
+"""
 
 from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+PASSWORD_MIN = 10
 
 
 class ConfigError(RuntimeError):
-    """A missing or malformed setting. The message names the variable, never its value."""
+    """A malformed setting. The message names the variable, never its value."""
 
 
-def _secret_key(name: str, *, required: bool) -> bytes | None:
-    """A 32-byte key given as base64 (`openssl rand -base64 32`)."""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        if required:
-            raise ConfigError(f"{name} is not set: 32 random bytes as base64 (openssl rand -base64 32)")
-        return None
-    try:
-        key = base64.b64decode(raw, validate=True)
-    except (binascii.Error, ValueError):
-        raise ConfigError(f"{name} is not valid base64") from None
-    if len(key) != 32:
-        raise ConfigError(f"{name} must decode to exactly 32 bytes")
-    return key
+@dataclass(frozen=True, slots=True)
+class Oidc:
+    """Sign-in to /admin with an OpenID Connect provider (Logto, Authentik, Keycloak, Google, ...)."""
+
+    issuer: str
+    client_id: str
+    client_secret: str
+    allowed: frozenset[str]
+    """User ids (`sub`) that may sign in."""
 
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Everything the service reads from its environment."""
-
-    public_url: str
-    """The address people use, without a trailing slash: redirect URIs and the CSRF origin check derive from it."""
     data_dir: Path
-    """The named volume: the SQLite file lives here."""
     key: bytes
-    """NOW_KEY: seals the Spotify sessions at rest."""
-    previous_key: bytes | None
-    """NOW_KEY_PREVIOUS: still opens sessions sealed before a key change; they are sealed again with NOW_KEY."""
-    session_secret: str
+    """Seals the Spotify logins at rest."""
+    previous_key: bytes | None = None
+    session_secret: str = ""
     """Signs the admin session cookie."""
-    logto_endpoint: str
-    logto_app_id: str
-    logto_app_secret: str
-    admin_subs: frozenset[str]
-    """Logto user ids allowed into /admin."""
-    static_dir: Path
-    """The built admin page."""
+    public_url: str = ""
+    """The address people use, without a trailing slash. Empty: taken from each request."""
+    admin_password: str = ""
+    oidc: Oidc | None = None
+    spotify_client_id: str = ""
+    """Your own Spotify app, for "Log in with Spotify" (optional; the web session needs none)."""
+    public_catalogue: bool = True
+    """PUBLIC_CATALOGUE=off: search and lookups need a token (so a read-only install has none)."""
+    env_sessions: dict[int, str] = field(default_factory=dict)
+    env_names: dict[int, str] = field(default_factory=dict)
+    static_dir: Path = Path("site/dist")
     host: str = "0.0.0.0"
     port: int = 8080
-    import_token: str = ""
-    """IMPORT_TOKEN: while set, PUT /api/import/{slot} takes sessions with this bearer token (a one-off copy from
-    another system); empty = that route answers 404."""
-
-    @property
-    def admin_enabled(self) -> bool:
-        """The admin page needs a Logto app and at least one allowed user."""
-        return bool(self.logto_app_id and self.logto_app_secret and self.admin_subs)
-
-    @property
-    def public_origin(self) -> str:
-        """Scheme and host of public_url, as a browser sends it in an Origin header."""
-        scheme, _, rest = self.public_url.partition("://")
-        return f"{scheme}://{rest.split('/', 1)[0]}"
 
     @classmethod
     def from_env(cls) -> Settings:
-        public_url = os.environ.get("PUBLIC_URL", "https://now.spotify.robyrew.com").strip().rstrip("/")
-        if not public_url.startswith(("https://", "http://")):
-            raise ConfigError("PUBLIC_URL must start with https:// (or http:// for a local run)")
-        session_secret = os.environ.get("SESSION_SECRET", "").strip()
-        if len(session_secret) < 32:
-            raise ConfigError("SESSION_SECRET must be at least 32 characters (openssl rand -base64 48)")
-        key = _secret_key("NOW_KEY", required=True)
-        assert key is not None
-        subs = frozenset(s.strip() for s in os.environ.get("ADMIN_SUBS", "").split(",") if s.strip())
+        data_dir = Path(_env("DATA_DIR") or "/data")
+        public_url = _env("PUBLIC_URL").rstrip("/")
+        if public_url and not public_url.startswith(("https://", "http://")):
+            raise ConfigError("PUBLIC_URL must start with https:// or http://")
+        password = os.environ.get("ADMIN_PASSWORD", "")
+        if password and len(password) < PASSWORD_MIN:
+            raise ConfigError(f"ADMIN_PASSWORD must be at least {PASSWORD_MIN} characters")
         try:
-            port = int(os.environ.get("PORT", "8080"))
+            port = int(_env("PORT") or "8080")
         except ValueError:
             raise ConfigError("PORT must be a number") from None
-        import_token = os.environ.get("IMPORT_TOKEN", "").strip()
-        if import_token and len(import_token) < 32:
-            raise ConfigError("IMPORT_TOKEN must be at least 32 characters (openssl rand -base64 32), or unset")
-        default_static = Path(__file__).resolve().parent.parent / "admin" / "dist"
+        key = _key("NOW_KEY") or key_file(data_dir)
+        session_secret = _env("SESSION_SECRET")
+        if session_secret and len(session_secret) < 32:
+            raise ConfigError("SESSION_SECRET must be at least 32 characters, or unset")
+        default_static = Path(__file__).resolve().parent.parent / "site" / "dist"
         return cls(
-            public_url=public_url,
-            data_dir=Path(os.environ.get("DATA_DIR", "/data")),
+            data_dir=data_dir,
             key=key,
-            previous_key=_secret_key("NOW_KEY_PREVIOUS", required=False),
-            session_secret=session_secret,
-            logto_endpoint=os.environ.get("LOGTO_ENDPOINT", "https://auth.robyrew.com").strip().rstrip("/"),
-            logto_app_id=os.environ.get("LOGTO_APP_ID", "").strip(),
-            logto_app_secret=os.environ.get("LOGTO_APP_SECRET", "").strip(),
-            admin_subs=subs,
-            static_dir=Path(os.environ.get("STATIC_DIR", str(default_static))),
-            host=os.environ.get("HOST", "0.0.0.0"),
+            previous_key=_key("NOW_KEY_PREVIOUS"),
+            session_secret=session_secret or hmac.new(key, b"now:session-cookie", hashlib.sha256).hexdigest(),
+            public_url=public_url,
+            admin_password=password,
+            oidc=_oidc(),
+            spotify_client_id=_env("SPOTIFY_CLIENT_ID"),
+            public_catalogue=_env("PUBLIC_CATALOGUE").lower() not in ("off", "no", "false", "0"),
+            env_sessions={n: v for n in range(1, 10) if (v := _numbered("SPOTIFY_SP_DC", n))},
+            env_names={n: v for n in range(1, 10) if (v := _numbered("SPOTIFY_NAME", n))},
+            static_dir=Path(_env("STATIC_DIR") or default_static),
+            host=_env("HOST") or "0.0.0.0",
             port=port,
-            import_token=import_token,
         )
+
+
+def _env(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def _numbered(name: str, n: int) -> str:
+    """NAME_1 to NAME_9; NAME alone means NAME_1."""
+    return _env(f"{name}_{n}") or (_env(name) if n == 1 else "")
+
+
+def _key(name: str) -> bytes | None:
+    raw = _env(name)
+    return _decode(raw, name) if raw else None
+
+
+def _decode(raw: str, name: str) -> bytes:
+    try:
+        key = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise ConfigError(f"{name} is not valid base64 (openssl rand -base64 32)") from None
+    if len(key) != 32:
+        raise ConfigError(f"{name} must decode to exactly 32 bytes (openssl rand -base64 32)")
+    return key
+
+
+def key_file(data_dir: Path) -> bytes:
+    """The key kept next to the data, made on the first run. NOW_KEY keeps it off the volume instead."""
+    path = data_dir / "secret.key"
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as handle:
+                handle.write(base64.b64encode(os.urandom(32)).decode() + "\n")
+        except FileExistsError:
+            pass
+        return _decode(path.read_text().strip(), str(path))
+    except OSError as error:
+        raise ConfigError(
+            f"cannot use {data_dir} ({type(error).__name__}). Mount a named volume there (-v now-data:/data), or let "
+            f"user id {os.getuid()} write to the folder you mounted"
+        ) from None
+
+
+def _oidc() -> Oidc | None:
+    """OIDC_*; the older LOGTO_* and ADMIN_SUBS names are read as well."""
+    issuer = _env("OIDC_ISSUER").rstrip("/")
+    if not issuer and _env("LOGTO_APP_ID"):
+        issuer = _env("LOGTO_ENDPOINT").rstrip("/") + "/oidc" if _env("LOGTO_ENDPOINT") else ""
+    client_id = _env("OIDC_CLIENT_ID") or _env("LOGTO_APP_ID")
+    secret = _env("OIDC_CLIENT_SECRET") or _env("LOGTO_APP_SECRET")
+    allowed = frozenset(s.strip() for s in (_env("OIDC_ALLOWED") or _env("ADMIN_SUBS")).split(",") if s.strip())
+    given = [bool(issuer), bool(client_id), bool(secret), bool(allowed)]
+    if not any(given):
+        return None
+    if not all(given):
+        raise ConfigError("sign-in with OIDC needs all of OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ALLOWED")
+    return Oidc(issuer, client_id, secret, allowed)

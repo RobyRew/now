@@ -1,0 +1,152 @@
+---
+import Layout from '../layouts/Layout.astro';
+import Code from '../components/Code.astro';
+import Glyph from '../components/Glyph.astro';
+import Icon from '@robyrew/ui/components/Icon.astro';
+
+// One static page; src/admin.ts shows the sign-in card or the player after asking the service.
+const round = 'grid place-items-center rounded-full text-ink-2 hover:text-ink disabled:opacity-40 aria-pressed:text-accent';
+---
+
+<Layout title="Player" description="Control Spotify, connect accounts and make API tokens." current="admin" noindex>
+  <section data-view="loading" class="flex items-center gap-3 text-ink-2" aria-live="polite"><span class="rw-spinner" aria-hidden="true"></span>Loading</section>
+
+  <section data-view="signin" class="mx-auto max-w-sm pt-6" hidden>
+    <h1 class="text-3xl font-semibold tracking-tight">Sign in</h1>
+    <p class="mt-2 text-ink-2">To control the player and manage the connected accounts.</p>
+    <form class="mt-7 flex flex-col gap-2" data-password-form hidden>
+      <label class="rw-label" for="password">Password</label>
+      <input class="rw-field" id="password" name="password" type="password" autocomplete="current-password" required />
+      <button class="rw-btn rw-btn--primary rw-btn--lg mt-3" type="submit">Sign in</button>
+    </form>
+    <a class="rw-btn rw-btn--lg mt-4 w-full" href="/admin/oidc" data-oidc hidden>Sign in with your account</a>
+    <p class="rw-hint rw-hint--error mt-4" role="alert" data-signin-problem hidden></p>
+  </section>
+
+  <div data-view="admin" hidden>
+    <h1 class="sr-only">Player</h1>
+    <p class="rw-card mb-6 px-4 py-3" role="status" data-notice hidden></p>
+
+    <section class="grid grid-cols-1 gap-8 md:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] md:gap-10" aria-label="Player" data-player>
+      <div class="mx-auto aspect-square w-full max-w-60 overflow-hidden rounded-2xl bg-fill shadow-e3 md:max-w-none"><img data-cover alt="" class="size-full object-cover" width="300" height="300" hidden /></div>
+      <div class="flex min-w-0 flex-col justify-center">
+        <div class="flex min-w-0 items-start justify-between gap-4">
+          <div class="min-w-0">
+            <p class="truncate text-2xl font-semibold tracking-tight" data-title>Nothing playing</p>
+            <p class="mt-1 truncate text-ink-2" data-artist>Start something in any Spotify app, or search below.</p>
+          </div>
+          <label class="w-44 shrink-0 text-sm" data-account-pick hidden><span class="sr-only">Account</span><select class="rw-field" data-account></select></label>
+        </div>
+        <div class="mt-6">
+          <input type="range" class="rw-range" min="0" max="1000" value="0" data-seek aria-label="Position in the song" disabled />
+          <p class="flex justify-between text-sm tabular-nums text-ink-3"><span data-elapsed>0:00</span><span data-length>0:00</span></p>
+        </div>
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-x-1 gap-y-4 sm:justify-start sm:gap-x-3">
+          <button type="button" class={`${round} size-11`} data-do="shuffle" aria-label="Shuffle" aria-pressed="false"><Glyph name="shuffle" /></button>
+          <button type="button" class={`${round} size-11`} data-do="previous" aria-label="Previous"><Glyph name="previous" size={26} /></button>
+          <button type="button" class="grid size-14 place-items-center rounded-full bg-ink text-ground disabled:opacity-40" data-do="toggle" aria-label="Play"><Glyph name="play" size={26} class="in-data-playing:hidden" /><Glyph name="pause" size={26} class="hidden in-data-playing:block" /></button>
+          <button type="button" class={`${round} size-11`} data-do="next" aria-label="Next"><Glyph name="next" size={26} /></button>
+          <button type="button" class={`${round} relative size-11`} data-do="repeat" aria-label="Repeat: off" aria-pressed="false"><Glyph name="repeat" /><span class="absolute right-1 top-1 text-[10px] font-bold" data-repeat-one hidden>1</span></button>
+          <label class="flex w-full items-center gap-2 text-ink-3 sm:ml-auto sm:w-40"><Glyph name="volume" size={20} class="shrink-0" /><span class="sr-only">Volume</span><input type="range" class="rw-range" min="0" max="100" value="50" data-volume /></label>
+        </div>
+        <p class="rw-hint mt-2 min-h-5" aria-live="polite" data-player-status></p>
+        <div class="mt-3 flex flex-wrap gap-2" data-devices></div>
+      </div>
+    </section>
+
+    <div class="mt-12 grid grid-cols-1 gap-10 lg:grid-cols-2">
+      <section aria-labelledby="find">
+        <h2 id="find" class="text-lg font-semibold">Play something</h2>
+        <form class="mt-3 flex gap-2" data-find role="search">
+          <label class="sr-only" for="find-q">Search Spotify, or paste a link</label>
+          <input class="rw-field rw-field--grow" id="find-q" type="search" placeholder="Search, or paste a Spotify link" autocomplete="off" required maxlength="200" />
+          <button class="rw-btn" type="submit"><Icon name="search" size={16} />Search</button>
+        </form>
+        <p class="rw-hint mt-2 min-h-5" aria-live="polite" data-find-status></p>
+        <ul class="divide-y divide-hair-soft" data-found></ul>
+      </section>
+      <section aria-labelledby="queue">
+        <h2 id="queue" class="text-lg font-semibold">Up next</h2>
+        <ol class="mt-3 divide-y divide-hair-soft" data-queue></ol>
+      </section>
+    </div>
+
+    <section class="mt-14" aria-labelledby="accounts">
+      <h2 id="accounts" class="text-lg font-semibold">Spotify accounts</h2>
+      <p class="mt-1 text-sm text-ink-3">The first one that's playing is shown on your page.</p>
+      <ul class="mt-4 grid gap-3" data-accounts></ul>
+      <details class="rw-disclosure mt-3" data-add>
+        <summary>Connect an account</summary>
+        <div class="rw-disclosure__body">
+        <div class="grid gap-6 pt-2 md:grid-cols-2">
+          <ol class="list-decimal space-y-2 pl-5 text-sm text-ink-2">
+            <li>Open a private window and log in at <a class="text-accent underline underline-offset-3" href="https://open.spotify.com" target="_blank" rel="noreferrer">open.spotify.com</a>.</li>
+            <li>Open the developer tools (F12, on a Mac ⌥⌘I). Under Application (Firefox and Safari: Storage), open Cookies.</li>
+            <li>Copy the value of <code>sp_dc</code> and paste it here.</li>
+            <li>Close the window <strong>without logging out</strong>.</li>
+          </ol>
+          <form class="flex flex-col gap-2" data-session>
+            <label class="rw-label" for="sp_dc">sp_dc</label>
+            <input class="rw-field font-mono" id="sp_dc" name="sp_dc" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required />
+            <label class="rw-label mt-2" for="label">Name on your page</label>
+            <input class="rw-field" id="label" name="label" maxlength="40" autocomplete="off" placeholder="Their Spotify username" />
+            <p class="rw-hint min-h-5" aria-live="polite" data-session-status></p>
+            <button class="rw-btn rw-btn--primary self-start" type="submit">Connect</button>
+          </form>
+        </div>
+        <details class="mt-6 border-t border-hair-soft pt-4 text-sm text-ink-2">
+          <summary class="cursor-pointer">Or use Spotify's own login, with Premium and your own Spotify app</summary>
+          <div class="mt-3 max-w-xl space-y-3">
+            <p>Create an app in <a class="text-accent underline underline-offset-3" href="https://developer.spotify.com/dashboard" target="_blank" rel="noreferrer">Spotify's dashboard</a> with this redirect URI, tick Web API, and paste its Client ID.</p>
+            <Code id="redirect" wrap />
+            <p class="rw-hint rw-hint--error" data-app-problem hidden></p>
+            <form class="flex gap-2" data-app>
+              <label class="sr-only" for="client_id">Client ID</label>
+              <input class="rw-field rw-field--grow font-mono" id="client_id" name="client_id" placeholder="Client ID" autocomplete="off" spellcheck="false" />
+              <button class="rw-btn" type="submit">Save</button>
+            </form>
+            <a class="rw-btn rw-btn--primary" href="/admin/spotify" data-spotify hidden>Log in with Spotify</a>
+          </div>
+        </details>
+        </div>
+      </details>
+    </section>
+
+    <section class="mt-14" aria-labelledby="tokens">
+      <h2 id="tokens" class="text-lg font-semibold">API tokens</h2>
+      <p class="mt-1 text-sm text-ink-3">For scripts, shortcuts and home automation. Send one as <code>Authorization: Bearer</code>.</p>
+      <ul class="mt-4 divide-y divide-hair-soft border-y border-hair-soft empty:hidden" data-tokens></ul>
+      <form class="mt-4 grid gap-2 sm:grid-cols-[minmax(0,1fr)_11rem_auto]" data-token-form>
+        <label class="sr-only" for="token-name">What is it for?</label>
+        <input class="rw-field" id="token-name" name="name" maxlength="40" placeholder="What is it for?" autocomplete="off" required />
+        <label class="sr-only" for="token-scope">What may it do?</label>
+        <select class="rw-field" id="token-scope" name="scope"><option value="control">Read and control</option><option value="read">Read only</option></select>
+        <button class="rw-btn" type="submit">Make a token</button>
+      </form>
+      <div class="mt-4" data-made hidden><p class="mb-2 text-sm">Copy it now. It isn't shown again.</p><Code id="token" wrap /></div>
+    </section>
+
+    <form class="mt-14" method="post" action="/admin/logout"><button type="submit" class="rw-btn rw-btn--plain">Sign out</button></form>
+  </div>
+
+  <template id="row">
+    <li class="flex items-center gap-3 py-2.5">
+      <img alt="" class="size-11 shrink-0 rounded-md bg-fill object-cover" width="44" height="44" loading="lazy" />
+      <span class="min-w-0 flex-1"><span class="block truncate font-medium" data-name></span><span class="block truncate text-sm text-ink-3" data-sub></span></span>
+      <button type="button" class="rw-btn rw-btn--sm" data-queue-it>Queue</button>
+      <button type="button" class="rw-btn rw-btn--sm rw-btn--primary" data-play-it>Play</button>
+    </li>
+  </template>
+  <template id="account">
+    <li class="rw-card flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
+      <span class="min-w-0 flex-1 basis-56"><span class="block truncate font-medium" data-name></span><span class="block truncate text-sm text-ink-3" data-last></span></span>
+      <span class="rw-badge" data-badge></span>
+      <button type="button" class="rw-btn rw-btn--sm" data-rename>Rename</button>
+      <button type="button" class="rw-btn rw-btn--sm rw-btn--danger" data-remove>Remove</button>
+    </li>
+  </template>
+
+  <script>
+    import '../admin';
+  </script>
+</Layout>

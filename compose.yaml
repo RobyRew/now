@@ -1,0 +1,52 @@
+# now, with Docker Compose. Everything is optional; put what you need in a .env file next to this one.
+#
+#   On this machine      docker compose up -d
+#   With a domain        COMPOSE_PROFILES=https   DOMAIN=now.example.com   (Caddy gets the certificate; open 80 and 443)
+#   Cloudflare Tunnel    COMPOSE_PROFILES=tunnel  TUNNEL_TOKEN=...         (its public hostname points to http://now:8080)
+#
+# Then connect Spotify:  docker exec -it now now add
+# Guide: https://now-spotify.robyrew.com/setup/
+
+services:
+  now:
+    image: ghcr.io/robyrew/now
+    container_name: now
+    restart: unless-stopped
+    ports:
+      - "${NOW_PORT:-8080}:8080"
+    volumes:
+      - now-data:/data
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      SPOTIFY_SP_DC: ${SPOTIFY_SP_DC:-}
+      SPOTIFY_NAME: ${SPOTIFY_NAME:-}
+      PUBLIC_CATALOGUE: ${PUBLIC_CATALOGUE:-}
+      NOW_KEY: ${NOW_KEY:-}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_ALLOWED: ${OIDC_ALLOWED:-}
+
+  caddy:
+    profiles: [https]
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:-localhost} --to now:8080
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+
+  tunnel:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+
+volumes:
+  now-data:
+  caddy-data:

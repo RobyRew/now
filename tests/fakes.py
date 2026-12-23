@@ -117,7 +117,23 @@ class FakeObserver:
         self.stopped = asyncio.Event()
         self.started = asyncio.Event()
         self.fail_with: BaseException | None = None
+        self.controller_id = "f" * 40
+        self.is_ready = False
+        self.sent: list[tuple[Any, ...]] = []
+        self.refuse: BaseException | None = None
         FakeObserver.instances.append(self)
+
+    def __getattr__(self, name: str) -> Any:
+        """Player's commands, noted instead of sent."""
+        if name not in ("play", "pause", "resume", "next", "previous", "seek", "volume", "shuffle", "repeat", "transfer", "add_to_queue"):
+            raise AttributeError(name)
+
+        async def command(*args: Any) -> None:
+            if self.refuse is not None:
+                raise self.refuse
+            self.sent.append((name, *args))
+
+        return command
 
     def add_listener(self, callback: Any, name: str) -> None:
         self.listeners.setdefault(name, []).append(callback)
@@ -129,11 +145,104 @@ class FakeObserver:
         self.started.set()
         if self.fail_with is not None:
             raise self.fail_with
+        self.is_ready = True
         await self.emit("ready")
         await self.stopped.wait()
 
     async def close(self) -> None:
         self.stopped.set()
+
+
+class FakeSpotify:
+    """accounts.spotify.com, api.spotify.com and a cover host, behind an httpx2 MockTransport."""
+
+    def __init__(self) -> None:
+        self.player: dict[str, Any] | None = None
+        self.requests: list[tuple[str, str, dict[str, str], Any]] = []
+        self.refresh = "refresh-1"
+        self.challenge = ""
+        self.answers: dict[str, httpx2.Response] = {}  # path -> what to answer instead
+
+    @property
+    def transport(self) -> httpx2.MockTransport:
+        return httpx2.MockTransport(self.handle)
+
+    def commands(self) -> list[tuple[str, str, dict[str, str], Any]]:
+        return [r for r in self.requests if r[0] != "GET"]
+
+    def handle(self, request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if request.url.host == "i.scdn.co":
+            return httpx2.Response(200, content=b"\xff\xd8jpeg", headers={"content-type": "image/jpeg"})
+        if path == "/api/token":
+            form = dict(urllib.parse.parse_qsl(request.content.decode()))
+            if form["grant_type"] == "authorization_code":
+                made = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+                if form["code"] != "good-code" or made != self.challenge:
+                    return httpx2.Response(400, json={"error": "invalid_grant"})
+            elif form["refresh_token"] != self.refresh:
+                return httpx2.Response(400, json={"error": "invalid_grant"})
+            else:
+                self.refresh = f"refresh-{int(self.refresh[8:]) + 1}"  # Spotify may rotate it; this one always does
+            return httpx2.Response(200, json={"access_token": f"access-for-{self.refresh}", "expires_in": 3600, "refresh_token": self.refresh})
+        assert request.headers["authorization"].startswith("Bearer access-for-")
+        path = path.removeprefix("/v1")
+        self.requests.append((request.method, path, dict(request.url.params), json.loads(request.content) if request.content else None))
+        if path in self.answers:
+            return self.answers[path]
+        if path == "/me":
+            return httpx2.Response(200, json={"id": "official-user"})
+        if path == "/me/player" and request.method == "GET":
+            return httpx2.Response(200, json=self.player) if self.player else httpx2.Response(204)
+        if path == "/me/player/devices":
+            return httpx2.Response(200, json={"devices": [{"id": "d" * 40, "name": "Kitchen", "type": "Speaker", "is_active": True, "volume_percent": 40}]})
+        return httpx2.Response(204)
+
+
+def web_player(*, playing: bool = True, title: str = "Teardrop", progress: int = 60_000, duration: int = 330_000) -> dict[str, Any]:
+    """GET /v1/me/player."""
+    return {
+        "is_playing": playing, "progress_ms": progress, "timestamp": int(time.time() * 1000) - 5000, "shuffle_state": True, "repeat_state": "context",
+        "device": {"id": "d" * 40, "name": "Kitchen", "type": "Speaker", "volume_percent": 40},
+        "context": {"uri": "spotify:album:49MNmJhZQewjt06rpwp6QR"},
+        "item": {"uri": "spotify:track:67Hna13dNDkZvBpTXRIaOJ", "name": title, "duration_ms": duration,
+                 "artists": [{"name": "Massive Attack", "uri": "spotify:artist:6FXMGgJwohJLUSr5nVlf9X"}],
+                 "album": {"name": "Mezzanine", "images": [{"url": "https://i.scdn.co/image/big", "width": 640}, {"url": "https://i.scdn.co/image/mid", "width": 300}]}},
+    }
+
+
+class FakeCatalogue:
+    """SpotAPI's anonymous Catalogue, with one song in it."""
+
+    opened = 0
+
+    async def __aenter__(self) -> FakeCatalogue:
+        FakeCatalogue.opened += 1
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        pass
+
+    TRACK = {"uri": "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9", "name": "Midnight City", "playcount": "1627572644", "duration": {"total_milliseconds": 243960},
+             "artists": {"items": [{"uri": "spotify:artist:63MQldklfxkjYDoUE4Tppz", "profile": {"name": "M83"}}]},
+             "album_of_track": {"name": "Hurry Up, We're Dreaming", "uri": "spotify:album:6EB14IXV5oyOiItGBv7mtG",
+                                "cover_art": {"sources": [{"url": "https://i.scdn.co/image/640", "width": 640}, {"url": "https://i.scdn.co/image/300", "width": 300}]}}}
+
+    async def search(self, query: str, *, types: tuple[str, ...], limit: int) -> dict[str, Any]:
+        return {"tracks": [self.TRACK][:limit] if "track" in types else [], "artists": []}
+
+    async def get_track(self, uri: str) -> dict[str, Any]:
+        if uri != self.TRACK["uri"]:
+            raise HTTPError("no such track", status_code=404)
+        return self.TRACK
+
+    get_album = get_artist = get_playlist = get_podcast = get_podcast_episode = get_profile = get_track
+
+    async def get_album_tracks(self, uri: str) -> Any:
+        for _ in range(3):
+            yield [self.TRACK, self.TRACK]
+
+    get_playlist_tracks = get_artist_releases = iter_podcast_episodes = get_album_tracks
 
 
 async def until(condition: Any, timeout: float = 2.0) -> None:

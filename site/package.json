@@ -1,8 +1,8 @@
 {
-  "name": "now-admin",
+  "name": "now-site",
   "private": true,
-  "version": "0.1.0",
-  "description": "The admin page of now.spotify.robyrew.com, built to static files the Python service serves at /admin/",
+  "version": "2.0.0",
+  "description": "The website of now: the live page, the setup guide and the admin page, built to static files",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
@@ -12,12 +12,14 @@
     "astro": "astro"
   },
   "devDependencies": {
-    "@robyrew/web-config": "github:RobyRew/web-config#v0.4.0",
+    "@robyrew/ui": "github:RobyRew/ui#v0.5.0",
+    "@robyrew/web-config": "github:RobyRew/web-config#v0.5.0",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.6",
-    "astro": "^7.4.12",
+    "astro": "^7.5.3",
+    "gsap": "^3.15.1",
     "tailwindcss": "^4.3.5",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "engines": {
     "node": ">=26"

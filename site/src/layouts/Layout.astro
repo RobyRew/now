@@ -1,0 +1,68 @@
+---
+import '../styles/global.css';
+import { themeBootstrap } from '@robyrew/web-config/theme-bootstrap';
+import Icon from '@robyrew/ui/components/Icon.astro';
+import { href, SOURCE } from '../config';
+
+interface Props {
+  title: string;
+  description: string;
+  current?: 'live' | 'setup' | 'admin';
+  noindex?: boolean;
+}
+const { title, description, current, noindex = false } = Astro.props;
+const links = [
+  { id: 'live', label: 'Live', to: href('/') },
+  { id: 'setup', label: 'Set up yours', to: href('/setup/') },
+];
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    {noindex && <meta name="robots" content="noindex" />}
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f2f2f2" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#090909" />
+    <link rel="icon" href={href('/favicon.svg')} type="image/svg+xml" />
+    <script is:inline set:html={themeBootstrap} />
+  </head>
+  <body class="flex min-h-dvh flex-col text-ink antialiased">
+    <a class="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-60 focus:rounded-ctl focus:bg-panel focus:px-4 focus:py-2" href="#main">Skip to content</a>
+    <header class="sticky top-0 z-50 px-4 pt-3">
+      <div class="rw-glass mx-auto flex w-full max-w-5xl items-center gap-1 rounded-full py-1.5 pl-3 pr-2 sm:gap-2">
+        <a href={href('/')} class="mr-auto flex items-center gap-2 text-[15px] font-semibold tracking-tight text-g-ink">
+          <img src={href('/favicon.svg')} alt="" class="size-7" width="28" height="28" />now
+        </a>
+        <nav class="flex items-center" aria-label="Main">
+          {links.map((link) => (
+            <a class="whitespace-nowrap rounded-full px-2.5 py-2 text-sm font-medium text-g-ink-dim hover:text-g-ink aria-[current=page]:text-g-ink sm:px-3" href={link.to} aria-current={current === link.id ? 'page' : undefined}>{link.label}</a>
+          ))}
+          <a class="whitespace-nowrap rounded-full px-2.5 py-2 text-sm font-medium text-g-ink-dim hover:text-g-ink aria-[current=page]:text-g-ink sm:px-3" href={href('/admin/')} data-admin-link aria-current={current === 'admin' ? 'page' : undefined} hidden={current !== 'admin'}>Player</a>
+        </nav>
+        <button type="button" class="rw-btn rw-btn--plain rw-btn--icon rw-btn--sm" data-theme-toggle aria-label="Switch between light and dark"><Icon name="sun" size={17} /></button>
+      </div>
+    </header>
+    <main id="main" class="mx-auto w-full max-w-5xl flex-1 px-4 pb-20 pt-8 sm:px-6 sm:pt-12"><slot /></main>
+    <footer class="mx-auto w-full max-w-5xl px-4 pb-10 text-sm text-ink-3 sm:px-6">
+      <div class="flex flex-wrap gap-x-5 gap-y-2 border-t border-hair pt-5">
+        <a class="hover:text-ink" href={SOURCE}>Source on GitHub</a>
+        <a class="hover:text-ink" href="https://github.com/Aran404/SpotAPI">Built on SpotAPI by Aran404</a>
+        <span class="sm:ml-auto">Not made by or connected to Spotify.</span>
+      </div>
+    </footer>
+    <script>
+      import { resolveTheme, setTheme } from '@robyrew/ui/theme.js';
+      document.querySelector('[data-theme-toggle]')?.addEventListener('click', () => {
+        const now = document.documentElement.dataset.theme ?? resolveTheme('system');
+        setTheme(now === 'dark' ? 'light' : 'dark');
+      });
+    </script>
+  </body>
+</html>

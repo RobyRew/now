@@ -1,0 +1,12 @@
+---
+/** Something to copy. `id` lets a script replace the text; the button always copies what is shown. */
+interface Props { text?: string; id?: string; wrap?: boolean; label?: string }
+const { text = '', id, wrap = false, label = 'Copy' } = Astro.props;
+---
+<div class:list={['code', wrap && 'code--wrap']} data-code>
+  <pre tabindex="0"><code id={id}>{text}</code></pre>
+  <button type="button" class="rw-btn rw-btn--sm" data-copy aria-label={label === 'Copy' ? undefined : label}>Copy</button>
+</div>
+<script>
+  import '../lib/copy';
+</script>

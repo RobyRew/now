@@ -1,104 +1,124 @@
 # now
 
-Always-on Spotify Connect observers for the record player on the [RobyRew GitHub profile](https://github.com/RobyRew),
-served as `GET /api/now`. Meant to run at `now.spotify.robyrew.com` (Dokploy on vps01).
+Your own Spotify API and page. See what's playing the moment it changes, search Spotify, and control your player from
+the web or from scripts. A free Spotify account is enough, and you don't need a Spotify developer account.
 
-One read-only SpotAPI observer per Spotify account (up to 9) stays connected and receives each account's player
-state as it changes. `/api/now` answers from memory: the first account playing, else the latest play. Accounts are
-added on `/admin`, after signing in with RobyRew ID (Logto), by pasting each account's `sp_dc` cookie.
+**Live:** https://now-spotify.robyrew.com · **Setup guide, with the commands for your case:** https://now-spotify.robyrew.com/setup/
 
-Why it is built this way (stack, RAM, where the sessions live, what the API exposes): [docs/design.md](docs/design.md).
+## Start
 
-## Endpoints
+```bash
+docker run -d --name now --restart unless-stopped -p 8080:8080 -v now-data:/data ghcr.io/robyrew/now
+docker exec -it now now add
+```
 
-| Path | Who | What |
+The first command starts it, the second connects your Spotify (it explains where to find the `sp_dc` cookie it asks
+for). Then open http://localhost:8080. The image runs on amd64 and 64-bit ARM.
+
+With your own domain and HTTPS, or public from home through a Cloudflare Tunnel: [compose.yaml](compose.yaml) has both,
+and the [setup guide](https://now-spotify.robyrew.com/setup/) writes its `.env` for you.
+
+## Two ways to run it
+
+| | Read only (default) | With a login |
 |---|---|---|
-| `GET /api/now` | anyone | `{"now": {...} \| null, "live": n, "at": "..."}`: the record player's fields (below), `live` = observers connected now |
-| `GET /healthz` | the host's site probe | `ok` |
-| `PUT /api/import/{1-9}` | `Authorization: Bearer <IMPORT_TOKEN>` | only while `IMPORT_TOKEN` is set (else 404): `{"sp_dc": "...", "label": "..."}`, checked and sealed like the admin page; for a one-off copy from another system |
-| `/admin/` | RobyRew ID users in `ADMIN_SUBS` | the accounts page (static Astro build) |
-| `/admin/login`, `/admin/callback`, `POST /admin/logout` | | Logto sign-in (authorization code + PKCE) |
-| `GET /admin/api/accounts`, `PUT/PATCH/DELETE /admin/api/accounts/{1-9}` | admin session | list, add/replace a session (`{"sp_dc": "..."}`), rename (`{"label": "..."}`), remove |
+| Switch it on | nothing to do | `docker exec -it now now password`, then `docker restart now` |
+| What's playing, the page, `card.svg`, search | open to anyone | open to anyone |
+| Player page, control API, your library | don't exist (404) | your login, or an API token |
+| Connect Spotify | `now add` on the server, or `SPOTIFY_SP_DC` | the same, or in the browser |
 
-`now` holds: `playing`, `paused`, `title`, `artist`, `cover`, `context`, `context_kind`, `device`, `device_type`,
-`user`, `platform`, `when`, `account`, `song_url`, `artist_url`, `context_url`, `user_url`, `play_url`: the same
-fields and rules as `.github/profile/data.py` in RobyRew/RobyRew. Nothing else leaves the service.
+## The API
 
-## Configuration
+For anyone, on every install:
 
-| Variable | Required | Meaning |
-|---|---|---|
-| `NOW_KEY` | yes | 32 random bytes, base64 (`openssl rand -base64 32`). Seals the sessions at rest. Keep a copy in the Ansible vault: without it the stored sessions cannot be opened. |
-| `NOW_KEY_PREVIOUS` | no | The key before a rotation; sessions sealed with it open and are sealed again with `NOW_KEY`. |
-| `SESSION_SECRET` | yes | 32+ characters (`openssl rand -base64 48`). Signs the admin session cookie. |
-| `PUBLIC_URL` | no | Default `https://now.spotify.robyrew.com`. Redirect URIs and the CSRF origin check derive from it. |
-| `LOGTO_ENDPOINT` | no | Default `https://auth.robyrew.com`. |
-| `LOGTO_APP_ID`, `LOGTO_APP_SECRET` | for /admin | The Logto app (below). Without them /admin answers 503 and `/api/now` keeps working. |
-| `ADMIN_SUBS` | for /admin | Comma-separated Logto user ids allowed into /admin. |
-| `DATA_DIR` | no | Default `/data` (the named volume). |
-| `PORT` | no | Default `8080`. |
-| `IMPORT_TOKEN` | no | 32+ characters. While set, `PUT /api/import/{slot}` accepts sessions with this bearer token. Set it for an import, unset it after. |
+| | |
+|---|---|
+| `GET /api/now` | `{"now": {...}, "live": 1, "at": "..."}`: the song playing, or the last one |
+| `GET /api/events` | the same as server-sent events (`now`), on every change |
+| `GET /card.svg`, `GET /play` | a picture for a README, and a link that goes to the song |
+| `GET /api/search?q=` | tracks, albums, artists, playlists; `type=` adds shows and episodes |
+| `GET /api/tracks/{id}` | also `albums`, `artists`, `playlists`, `shows`, `episodes`, `users`; `?full=1` for everything Spotify sends |
+| `GET /api/albums/{id}/tracks` | also `playlists/{id}/tracks`, `artists/{id}/top-tracks`, `/albums`, `/related`, `shows/{id}/episodes` |
+| `GET /api/lookup?url=` | whatever a Spotify link points to |
 
-## Deploying
+With a login. Make a token on the player page or with `now token "My shortcut"`:
 
-1. **Logto** (console on the tailnet): new application, type *Traditional Web*, **first-party**. Redirect URI
-   `https://now.spotify.robyrew.com/admin/callback`. Its App ID and secret go into the Dokploy env.
-2. **DNS**: A `now.spotify` → 94.143.138.233 and AAAA → 2001:ba0:20d:3c00::1 in the robyrew.com zone, before the
-   Dokploy domain is created (Traefik asks Let's Encrypt at once).
-3. **Dokploy** (Tools environment): application `now-spotify` from the image `ghcr.io/robyrew/now:latest`, port
-   8080, `memoryLimit` `"335544320"` (320 MiB, see below), named volume `now-spotify-data` mounted at `/data`, the variables
-   above, domain `now.spotify.robyrew.com` with Let's Encrypt. The repository secret `DOKPLOY_DEPLOY_WEBHOOK` holds
-   the app's deploy webhook; CI calls it after each image push to main (`request_deploy: true`).
-4. **Infrastructure repo**: `now-spotify-data` into `backup_docker_volumes` and `report_expected_app_mounts`, and the host
-   into the site probe (`/healthz`).
+```bash
+curl -X POST https://now.example.com/api/player/pause -H "Authorization: Bearer now_..."
+curl -X POST https://now.example.com/api/player/volume -H "Authorization: Bearer now_..." \
+     -H "Content-Type: application/json" -d '{"percent": 40}'
+```
 
-The image has no Docker healthcheck on purpose: exec probes leaked pids and kernel memory on vps01 (2026-09).
+| | |
+|---|---|
+| `GET /api/player` | what plays, the devices, the queue, shuffle, repeat |
+| `POST /api/player/{command}` | `play` (`uri`), `pause`, `next`, `previous`, `seek` (`position_ms`), `volume` (`percent`), `shuffle` (`on`), `repeat` (`mode`), `transfer` (`device`), `queue` (`uri`) |
+| `GET /api/me/liked`, `/library`, `/top`, `/recent` | your library; `PUT` and `DELETE /api/me/liked` with `uris` |
+| `POST /api/me/playlists` | make a playlist (`name`); `POST` and `DELETE .../{id}/tracks` with `uris` |
 
-**Memory, measured on vps01 (2026-11-26):** about 45–70 MiB with no account, about 150 MiB with 3. In an isolated
-process one account's sign-in added 48 MB (anonymous RSS) and its Connect observer 12 MB more: SpotAPI keeps the
-web-player bundle per session (4.5 MB as a Python string) and further response text, and wreq holds native
-memory per client. The 320 MiB limit leaves room for about 8 accounts.
+`?account=2` picks one of several accounts. Without it, commands go to the one `/api/now` shows. Each install describes
+its own API at `/openapi.json`.
 
-## Local run and tests
+## Commands
+
+`docker exec -it now now <command>`: `add`, `accounts`, `rename`, `remove`, `password`, `token`. The running service
+notices changes by itself; only switching the login on or off needs a restart.
+
+## Settings
+
+All optional.
+
+| Variable | Meaning |
+|---|---|
+| `PUBLIC_URL` | Your address, like `https://now.example.com`. Default: the address each visitor used. |
+| `ADMIN_PASSWORD` | Switches the login on (10+ characters). `now password` does the same without a variable. |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ALLOWED` | Login with an OpenID provider. `OIDC_ALLOWED` lists the user ids (`sub`); the redirect address is `<PUBLIC_URL>/admin/callback`. The older `LOGTO_*` and `ADMIN_SUBS` names still work. |
+| `SPOTIFY_SP_DC`, `SPOTIFY_NAME` | An account and its name, for hosts without a terminal. More: `SPOTIFY_SP_DC_2` to `_9`. |
+| `PUBLIC_CATALOGUE` | `off` closes search and lookups to visitors. They share 60 questions a minute otherwise. |
+| `SPOTIFY_CLIENT_ID` | Your own Spotify app, for the official login (below). |
+| `NOW_KEY`, `NOW_KEY_PREVIOUS` | 32 random bytes in base64: encrypts the saved Spotify logins. Without it a key is made in `/data/secret.key`, so a copy of the volume then holds both. The second one is for changing keys. |
+| `DATA_DIR`, `PORT`, `SESSION_SECRET` | Defaults: `/data`, `8080`, derived from the key. |
+
+## The page on GitHub Pages
+
+Fork this repository, choose GitHub Actions as the source under Settings, Pages, add the repository variable `NOW_API`
+with your service's https address, and run the workflow *Website on GitHub Pages*. The page is then served by GitHub and
+reads your API.
+
+## Good to know
+
+- **It's unofficial.** Through SpotAPI it talks to Spotify like the web player does. Spotify's terms don't cover that;
+  Spotify can change something and break it, or act against an account.
+- **`sp_dc` is as good as being logged in.** It's encrypted before it is saved (AES-256-GCM), never sent back and never
+  logged. Connect accounts that are yours, or whose owner agreed.
+- **Prefer Spotify's official login?** With Premium and your own Spotify app: `now add --app`, or the player page. It
+  covers the player, not the library, and notices a new song within ten seconds.
+- **Memory:** 50 to 70 MB without accounts, up to about 30 MB more per account right after it connects.
+
+## Development
 
 ```bash
 python3 -m venv .venv.nosync
 .venv.nosync/bin/pip install --require-hashes -r requirements.txt
 .venv.nosync/bin/python -m unittest discover -s tests -t .
-(cd admin && npm ci --ignore-scripts && npm run build)
+(cd site && npm ci --ignore-scripts && npm run build)
 .venv.nosync/bin/python scripts/dev.py
 ```
 
-`scripts/dev.py` runs the service unchanged on http://localhost:4350 with a fake Spotify (scripted accounts) and a
-fake Logto on :4351. The tests use the same fakes and never reach Spotify or Logto. `.venv.nosync` keeps the
-virtualenv out of iCloud.
+The last line runs a read-only install and one with a login next to each other, with demo accounts that obey the
+player. The tests never reach Spotify. How it is built and why: [docs/design.md](docs/design.md).
 
-## Dependencies
-
-`requirements.in` lists the pinned runtime packages; `requirements.txt` is generated from it with hashes:
-
-```bash
-uv pip compile requirements.in --universal --generate-hashes --python-version 3.13 --no-header --annotation-style line -o requirements.txt
-```
-
-## Sessions and logs
-
-- An `sp_dc` is a whole Spotify web session. It travels only in the body of an admin request and is checked with
-  Spotify (the account's profile names the user). It is then sealed with AES-256-GCM (the slot number is bound in as
-  associated data) and stored in SQLite on the volume. The admin API never returns it.
-- Log lines carry a slot, an event, an error type and an HTTP status. SpotAPI's own loggers are off, and no log
-  line prints a traceback: exception messages and URLs can carry a cookie or a token.
+`requirements.txt` is generated from `requirements.in`:
+`uv pip compile requirements.in --universal --generate-hashes --python-version 3.13 --no-header --annotation-style line -o requirements.txt`
 
 ## Credits
 
-- **[SpotAPI](https://github.com/Aran404/SpotAPI)** by [Aran404](https://github.com/Aran404) does the hard part: the
-  Spotify web-player sign-in from an `sp_dc` cookie, the Spotify Connect dealer connection and the player state this
-  service reads. `now/observer.py` builds on its `PlayerStatus` class. SpotAPI is licensed under the GNU GPL v3.0;
-  the published image ships it unchanged, with its license in `spotapi-2.1.3.dist-info/licenses/LICENSE`.
-- **[wreq](https://github.com/0x676e67/wreq-python)** by 0x676e67 is the HTTP client underneath SpotAPI, with a
-  Chrome TLS fingerprint (Apache-2.0).
+- **[SpotAPI](https://github.com/Aran404/SpotAPI)** by [Aran404](https://github.com/Aran404) does the hard part: the web
+  player's sign-in, the live Connect connection, the player commands and the catalogue. It is licensed under the GNU GPL
+  v3.0; the image ships it unchanged, with its license in `spotapi-2.1.3.dist-info/licenses/LICENSE`.
+- **[wreq](https://github.com/0x676e67/wreq-python)** by 0x676e67 is the HTTP client underneath SpotAPI (Apache-2.0).
 
 ## License
 
-Apache-2.0 for this repository's own code. SpotAPI, which it imports, is GPL-3.0; Apache-2.0 code can be combined
-with GPL-3.0 code, and the combined image is distributed under the terms of both.
+Apache-2.0 for this repository's own code. SpotAPI, which it imports, is GPL-3.0; Apache-2.0 code can be combined with
+GPL-3.0 code, and the combined image is distributed under the terms of both.

@@ -1,7 +1,8 @@
-"""One Spotify account, watched for as long as the service runs.
+"""An account connected with its Spotify web session (sp_dc), through SpotAPI: changes arrive by push.
 
-`Observer` is SpotAPI's read-only Connect observer (`PlayerStatus`; `Player`, which adds playback commands, is never
-imported here) with two changes for an always-on service:
+`Observer` is SpotAPI's read-only Connect observer, `PlayerStatus`. `Player`, which adds playback commands, is only
+imported when the service has a login (controller_class()), so a read-only install holds no code path that sends one.
+Both get the same changes for an always-on service (`_AlwaysOn`):
 
 - SpotAPI's `connect()` waits up to 15 s for a first player state and fails without one, and `start()` then
   reconnects, every 30 s at most. An account with nothing loaded on any device sends no player state, so it would
@@ -26,23 +27,27 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from functools import cache
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
 from spotapi import Account, AsyncClient, Catalogue, LoginExpired
+from spotapi.models.playback import Device
 from spotapi.status import PlayerStatus
 from spotapi.types import HTTPError
 
 from . import record as records
+from .controls import ControlError
 
 log = logging.getLogger("now")
 
-OBSERVER_NAME = "robyrew-now"
+OBSERVER_NAME = "now"
 EXPIRED_RETRY = 6 * 3600  # seconds between sign-in attempts once a session has expired
 ERROR_RETRY_MIN = 30  # first pause after another failure; doubles up to ERROR_RETRY_MAX
 ERROR_RETRY_MAX = 30 * 60
 STABLE_AFTER = 600  # a connection that lasted this long resets the failure count
+QUEUE_SHOWN = 20
 DETAILS_CACHE = 64  # track URIs whose catalogue details are kept per account
 
 
@@ -53,6 +58,7 @@ class Hub(Protocol):
     def on_idle(self, slot: int) -> None: ...
     def on_username(self, slot: int, username: str) -> None: ...
     def on_status(self, slot: int) -> None: ...
+    def on_secret(self, slot: int, secret: str) -> None: ...
 
 
 SignIn = Callable[[str], Awaitable[Any]]
@@ -118,12 +124,22 @@ def extras_of(player: Mapping[str, Any]) -> dict[str, str]:
     return found
 
 
-class Observer(PlayerStatus):
-    """PlayerStatus for an always-on service; see the module docstring for the two changes."""
+def devices_of(cluster: Mapping[str, Any]) -> tuple[Device, ...]:
+    """The devices of a raw cluster. SpotAPI reads them only when a player state comes with them."""
+    found = []
+    raw = cluster.get("devices")
+    for id, value in (raw.items() if isinstance(raw, Mapping) else ()):
+        if isinstance(value, Mapping):
+            volume = _integer(value["volume"]) if "volume" in value else None
+            found.append(Device(id, str(value.get("name", "")), str(value.get("device_type", "")), volume,
+                                value.get("can_play") is True, False))
+    return tuple(found)
 
-    def __init__(self, session: Any, *, name: str = OBSERVER_NAME) -> None:
-        super().__init__(session, name=name)
-        self.extras: dict[str, str] = {}
+
+class _AlwaysOn:
+    """The changes for an always-on service (module docstring), on PlayerStatus or Player."""
+
+    extras: dict[str, str]
 
     async def _wait_for_initial_snapshot(self, timeout: float) -> None:
         try:
@@ -140,6 +156,7 @@ class Observer(PlayerStatus):
             if self.state is not None and _integer(cluster.get("timestamp")) < self.state.timestamp:
                 return  # older than the state already held
             self.state = None
+            self.devices = devices_of(cluster)
             self.extras = {}
             self._snapshot.set()
             self._events.dispatch("idle")
@@ -149,8 +166,33 @@ class Observer(PlayerStatus):
         super()._update_cluster(cluster)
 
 
+class Observer(_AlwaysOn, PlayerStatus):
+    """Reads one account's player."""
+
+    def __init__(self, session: Any, *, name: str = OBSERVER_NAME) -> None:
+        super().__init__(session, name=name)
+        self.extras = {}
+
+
+@cache
+def controller_class() -> type[Observer]:
+    """Observer with SpotAPI's playback commands, for a service with a login."""
+    from spotapi import Player
+
+    class Controller(_AlwaysOn, Player):
+        """Reads and controls one account's player."""
+
+        def __init__(self, session: Any, *, name: str = OBSERVER_NAME) -> None:
+            super().__init__(session, name=name)
+            self.extras = {}
+
+    return Controller  # type: ignore[return-value]
+
+
 class Watcher:
     """Keeps one account's Observer running until stop()."""
+
+    kind = "session"
 
     def __init__(
         self,
@@ -180,6 +222,7 @@ class Watcher:
         self._observer_cls = observer_cls
         self._catalogue_cls = catalogue_cls
         self._observer: Any = None
+        self._client: Any = None
         self._stopping = False
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -209,7 +252,7 @@ class Watcher:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         if self._handover is not None:
-            await _close_quietly(self._handover)
+            await close_quietly(self._handover)
             self._handover = None
         self._set("stopped")
 
@@ -224,6 +267,7 @@ class Watcher:
                 client = self._handover or await self._sign_in(self._cookie)
                 self._handover = None
                 async with client:
+                    self._client = client
                     if not self.username:
                         await self._find_username(client)
                     observer = self._observer_cls(client, name=OBSERVER_NAME)
@@ -254,7 +298,7 @@ class Watcher:
                 log.info("slot %d: stopped (%s); trying again in %d s", self.slot, describe(error), pause)
                 await self._pause(pause)
             finally:
-                self._observer = None
+                self._observer = self._client = None
 
     async def _pause(self, seconds: float) -> None:
         self._wake.clear()
@@ -318,6 +362,64 @@ class Watcher:
             self._logged = (kind, time.monotonic())
             log.info("slot %d: connection problem (%s)", self.slot, kind)
 
+    # ── the player API ──────────────────────────────────────────────────────
+
+    def _ready_observer(self) -> Any:
+        observer = self._observer
+        if observer is None or not observer.is_ready:
+            raise ControlError("account_not_connected", 503)
+        return observer
+
+    def session(self) -> Any:
+        """The account's open SpotAPI client, for its library (library.py)."""
+        if self._client is None or not self.connected:
+            raise ControlError("account_not_connected", 503)
+        return self._client
+
+    async def player(self) -> dict[str, Any]:
+        observer = self._ready_observer()
+        state = observer.state
+        active = state.active_device_id if state is not None else None
+        devices = [
+            {"id": d.id, "name": d.name, "type": (d.type or "").lower(), "active": d.id == active, "volume": d.volume_percent}
+            for d in observer.devices
+            if d.id != observer.controller_id and not d.id.startswith("hobs_") and d.can_play
+        ]
+        return {
+            "shuffle": bool(state and state.shuffle),
+            "repeat": state.repeat_mode if state is not None else "off",
+            "devices": devices,
+            "queue": [{"title": t.name, "artist": t.artist, "uri": t.uri, "url": records.open_url(t.uri)}
+                      for t in (state.next_tracks if state is not None else ()) if t.name][:QUEUE_SHOWN],
+        }
+
+    async def control(self, action: str, args: dict[str, Any]) -> None:
+        """Send one command. It is sent once: after a timeout Spotify may still carry it out."""
+        observer = self._ready_observer()
+        if action != "transfer" and (observer.state is None or not observer.state.active_device_id):
+            raise ControlError("no_active_device")
+        calls: dict[str, Callable[[], Awaitable[None]]] = {
+            "play": lambda: observer.play(args["uri"]) if "uri" in args else observer.resume(),
+            "pause": lambda: observer.pause(),
+            "next": lambda: observer.next(),
+            "previous": lambda: observer.previous(),
+            "seek": lambda: observer.seek(args["position_ms"]),
+            "volume": lambda: observer.volume(args["percent"]),
+            "shuffle": lambda: observer.shuffle(args["on"]),
+            "repeat": lambda: observer.repeat(args["mode"]),
+            "transfer": lambda: observer.transfer(args["device"]),
+            "queue": lambda: observer.add_to_queue(args["uri"]),
+        }
+        try:
+            await calls[action]()
+        except ValueError:
+            raise ControlError("not_allowed_right_now") from None
+        except TimeoutError:
+            raise ControlError("no_confirmation_from_spotify", 504) from None
+        except Exception as error:
+            log.info("slot %d: %s failed (%s)", self.slot, action, describe(error))
+            raise ControlError("spotify_refused", 502) from None
+
     async def _track_details(self, observer: Any, uri: str) -> tuple[str, str, str, str] | None:
         if not uri.startswith("spotify:track:"):
             return None
@@ -336,7 +438,7 @@ class Watcher:
         return details
 
 
-async def _close_quietly(client: Any) -> None:
+async def close_quietly(client: Any) -> None:
     try:
         await client.close()
     except Exception as error:

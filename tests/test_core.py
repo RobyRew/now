@@ -23,15 +23,36 @@ KEY, OTHER = os.urandom(32), os.urandom(32)
 
 
 class ConfigTest(unittest.TestCase):
-    def test_import_token_is_off_or_long(self) -> None:
-        base = {"SESSION_SECRET": "s" * 48, "NOW_KEY": base64.b64encode(os.urandom(32)).decode()}
-        with mock.patch.dict(os.environ, base | {"IMPORT_TOKEN": "short"}, clear=True):
-            with self.assertRaises(ConfigError):
-                Settings.from_env()
-        with mock.patch.dict(os.environ, base, clear=True):
-            self.assertEqual(Settings.from_env().import_token, "")
-        with mock.patch.dict(os.environ, base | {"IMPORT_TOKEN": "k" * 40}, clear=True):
-            self.assertEqual(Settings.from_env().import_token, "k" * 40)
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def settings(self, **env: str) -> Settings:
+        with mock.patch.dict(os.environ, {"DATA_DIR": self.dir.name} | env, clear=True):
+            return Settings.from_env()
+
+    def test_nothing_needs_to_be_set(self) -> None:
+        first, second = self.settings(), self.settings()
+        self.assertEqual(first.key, second.key)  # made once, then read from the data folder
+        self.assertEqual(stat.S_IMODE((Path(self.dir.name) / "secret.key").stat().st_mode), 0o600)
+        self.assertEqual(first.session_secret, second.session_secret)
+        self.assertEqual((first.public_url, first.admin_password, first.oidc, first.env_sessions), ("", "", None, {}))
+        given = base64.b64encode(os.urandom(32)).decode()
+        self.assertNotEqual(self.settings(NOW_KEY=given).key, first.key)
+
+    def test_bad_values_name_the_variable(self) -> None:
+        for name, value in (("ADMIN_PASSWORD", "short"), ("NOW_KEY", "nope"), ("PUBLIC_URL", "now.example"), ("PORT", "x"), ("OIDC_ISSUER", "https://id.example")):
+            with self.assertRaisesRegex(ConfigError, name):
+                self.settings(**{name: value})
+        with self.assertRaisesRegex(ConfigError, "named volume"):
+            self.settings(DATA_DIR="/dev/null/x")
+
+    def test_accounts_and_the_older_names(self) -> None:
+        found = self.settings(SPOTIFY_SP_DC="a", SPOTIFY_SP_DC_3="c", SPOTIFY_NAME_3="Third")
+        self.assertEqual((found.env_sessions, found.env_names), ({1: "a", 3: "c"}, {3: "Third"}))
+        old = self.settings(LOGTO_ENDPOINT="https://auth.example", LOGTO_APP_ID="id", LOGTO_APP_SECRET="s", ADMIN_SUBS="u1, u2").oidc
+        assert old is not None
+        self.assertEqual((old.issuer, old.allowed), ("https://auth.example/oidc", frozenset({"u1", "u2"})))
 
 
 class SealerTest(unittest.TestCase):
@@ -89,6 +110,28 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.put(10, b"x", "u")
         self.assertTrue(self.store.delete(1) is False)
+        self.assertEqual(self.store.free_slot(), 1)
+
+    def test_a_file_from_the_first_version_opens(self) -> None:
+        import sqlite3
+
+        path = Path(self.dir.name) / "old.db"
+        old = sqlite3.connect(path)
+        old.execute("CREATE TABLE accounts (slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 1 AND 9), session BLOB NOT NULL, label TEXT NOT NULL "
+                    "DEFAULT '', username TEXT NOT NULL DEFAULT '', added_at TEXT NOT NULL, record TEXT, record_at REAL)")
+        old.execute("INSERT INTO accounts VALUES (2, x'01', 'Two', 'u', '2026-11-26', NULL, NULL)")
+        old.commit()
+        old.close()
+        store = Store(path)
+        self.assertEqual([(r.slot, r.kind, r.label) for r in store.rows()], [(2, "session", "Two")])
+        store.close()
+
+    def test_tokens_are_kept_as_hashes(self) -> None:
+        token = self.store.add_token("Shortcut", "control")
+        self.assertEqual((self.store.token_scope(token), self.store.token_scope(token + "x")), ("control", None))
+        self.assertNotIn(token.encode(), self.path.read_bytes())
+        self.assertTrue(self.store.delete_token(self.store.tokens()[0]["id"]))
+        self.assertIsNone(self.store.token_scope(token))
 
 
 def state_of(raw: dict) -> tuple[PlayerState, tuple[Device, ...]]:
@@ -153,6 +196,16 @@ class RecordTest(unittest.TestCase):
         paused = records.Record(fields={"playing": False, "paused": True, "when": ""}, at=now)
         self.assertTrue(records.shown(paused, now + records.PAUSED_FOR - 1)["paused"])
         self.assertFalse(records.shown(paused, now + records.PAUSED_FOR + 1)["paused"])
+
+    def test_progress_moves_while_it_plays(self) -> None:
+        state, devices = state_of(cluster(position=30_000, duration=240_000))
+        made = records.build(state, devices, {}, slot=1, label="", username="u")
+        assert made is not None
+        back = records.Record.from_json(made.to_json())
+        assert back is not None
+        self.assertAlmostEqual(records.shown(back, back.seen + 10)["progress_ms"], 40_000, delta=300)
+        self.assertEqual(records.shown(back, back.seen + 9999)["progress_ms"], 240_000)
+        self.assertEqual(records.shown(back)["duration_ms"], 240_000)
 
     def test_json_round_trip_keeps_only_deck_fields(self) -> None:
         made = records.Record(fields={"title": "t", "cookie": "nope"}, at=5.0, ends_at=None, track_uri="spotify:track:x")

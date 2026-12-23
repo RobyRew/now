@@ -1,0 +1,93 @@
+---
+import Layout from '../layouts/Layout.astro';
+import Code from '../components/Code.astro';
+import Turntable from '../components/Turntable.astro';
+import Icon from '@robyrew/ui/components/Icon.astro';
+import { href } from '../config';
+
+const run = `docker run -d --name now --restart unless-stopped \\
+  -p 8080:8080 -v now-data:/data ghcr.io/robyrew/now
+docker exec -it now now add`;
+---
+
+<Layout title="now: what's playing on Spotify" description="What is playing on Spotify right now, as a page and as an API you can run yourself." current="live">
+  <section class="grid grid-cols-1 items-center gap-8 sm:gap-10 md:grid-cols-[minmax(0,5fr)_minmax(0,6fr)] md:gap-14" aria-live="polite">
+    <div class="mx-auto w-full max-w-[21rem] md:max-w-none"><Turntable /></div>
+    <div class="min-w-0">
+      <p class="flex items-center gap-2 text-sm font-medium text-ink-2"><span class="rw-dot" data-dot></span><span data-status>Connecting</span></p>
+      <h1 class="mt-3 text-balance text-4xl font-semibold leading-[1.05] tracking-tight sm:text-5xl" data-title>&nbsp;</h1>
+      <p class="mt-3 text-lg text-ink-2 sm:text-xl" data-artist></p>
+      <p class="mt-1 text-ink-3" data-context></p>
+      <div class="mt-7" data-progress hidden>
+        <div class="bar"><span data-bar></span></div>
+        <p class="mt-2 flex justify-between text-sm tabular-nums text-ink-3"><span data-elapsed></span><span data-length></span></p>
+      </div>
+      <div class="rw-actions mt-7" data-links hidden>
+        <a class="rw-btn rw-btn--primary" data-song target="_blank" rel="noreferrer">Open in Spotify</a>
+        <a class="rw-btn rw-btn--plain" data-user target="_blank" rel="noreferrer"></a>
+      </div>
+      <div class="mt-6" data-empty hidden>
+        <p class="text-ink-2">Connect an account on the machine that runs this service:</p>
+        <div class="mt-3"><Code text="docker exec -it now now add" /></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="mt-20 sm:mt-28" aria-labelledby="use">
+    <h2 id="use" class="text-2xl font-semibold tracking-tight sm:text-3xl">Use it in your own things</h2>
+    <p class="mt-2 max-w-2xl text-ink-2">This page only shows what the API answers. No key and no login to read it.</p>
+    <div class="mt-6 grid grid-cols-1 gap-5 lg:grid-cols-2">
+      <div class="min-w-0">
+        <p class="mb-2 text-sm font-medium">What <code>/api/now</code> says right now</p>
+        <div class="code max-h-[25.5rem] overflow-auto" data-code><pre tabindex="0"><code data-json>…</code></pre></div>
+      </div>
+      <div class="flex min-w-0 flex-col gap-5">
+        <div>
+          <p class="mb-2 text-sm font-medium">Ask once</p>
+          <Code id="curl" />
+        </div>
+        <div>
+          <p class="mb-2 text-sm font-medium">Be told when it changes</p>
+          <Code id="js" />
+        </div>
+        <div>
+          <p class="mb-2 text-sm font-medium">Show it in a README</p>
+          <Code id="readme" wrap />
+          <a class="mt-3 block w-fit" data-card-link><img data-card alt="" width="460" height="128" class="h-auto max-w-full" /></a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="mt-20 sm:mt-28" aria-labelledby="search" data-explorer hidden>
+    <h2 id="search" class="text-2xl font-semibold tracking-tight sm:text-3xl">Look anything up</h2>
+    <p class="mt-2 max-w-2xl text-ink-2">Songs, albums, artists and playlists as short, flat JSON. It asks Spotify without anybody's account.</p>
+    <form class="mt-6 flex max-w-2xl gap-2" data-search role="search">
+      <label class="sr-only" for="q">Search Spotify</label>
+      <input class="rw-field rw-field--grow" id="q" name="q" type="search" placeholder="Try Midnight City" autocomplete="off" required maxlength="200" />
+      <button class="rw-btn rw-btn--primary" type="submit"><Icon name="search" size={16} />Search</button>
+    </form>
+    <p class="mt-3 min-h-5 text-sm text-ink-3" data-search-status aria-live="polite"></p>
+    <ul class="mt-3 grid gap-x-6 sm:grid-cols-2" data-results></ul>
+  </section>
+
+  <section class="mt-20 grid grid-cols-1 gap-6 rounded-[1.75rem] border border-hair bg-panel p-6 sm:mt-28 sm:p-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:items-center" aria-labelledby="own">
+    <div>
+      <h2 id="own" class="text-2xl font-semibold tracking-tight sm:text-3xl">Run your own</h2>
+      <p class="mt-2 text-ink-2">Two commands: one starts it, one connects your Spotify. A free account is enough.</p>
+      <div class="rw-actions mt-6"><a class="rw-btn rw-btn--primary" href={href('/setup/')}>Set it up</a></div>
+    </div>
+    <Code text={run} />
+  </section>
+
+  <template id="result">
+    <li class="border-b border-hair-soft"><a class="flex items-center gap-3 py-3" target="_blank" rel="noreferrer">
+      <img alt="" class="size-12 shrink-0 rounded-md bg-fill object-cover" loading="lazy" width="48" height="48" />
+      <span class="min-w-0"><span class="block truncate font-medium" data-name></span><span class="block truncate text-sm text-ink-3" data-sub></span></span>
+    </a></li>
+  </template>
+
+  <script>
+    import '../home';
+  </script>
+</Layout>

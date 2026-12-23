@@ -1,6 +1,6 @@
 name: Test, build and publish
 
-# Tests (Python, then the admin page's type check and build); on main, the image is then built by the fleet's shared
+# Tests (Python, then the website's type check and build); on main, the image is then built by the fleet's shared
 # workflow in RobyRew/platform and pushed to ghcr.io/robyrew/now.
 
 on:
@@ -31,17 +31,17 @@ jobs:
         run: |
           pip install --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 
-      - name: Tests (fake Spotify, fake Logto)
+      - name: Tests (fake Spotify, fake OpenID provider)
         run: python -m unittest discover -s tests -t . -v
 
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
           cache: npm
-          cache-dependency-path: admin/package-lock.json
+          cache-dependency-path: site/package-lock.json
 
-      - name: Admin page (type check and build)
-        working-directory: admin
+      - name: Website (type check and build)
+        working-directory: site
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
@@ -57,5 +57,6 @@ jobs:
     with:
       # POSTs the Dokploy app's deploy webhook (repository secret DOKPLOY_DEPLOY_WEBHOOK) after the push.
       request_deploy: true
+      platforms: linux/amd64,linux/arm64
     secrets:
       DOKPLOY_DEPLOY_WEBHOOK: ${{ secrets.DOKPLOY_DEPLOY_WEBHOOK }}

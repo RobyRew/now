@@ -1,0 +1,12 @@
+---
+import Layout from '../layouts/Layout.astro';
+import { href } from '../config';
+---
+<Layout title="Page not found" description="This page does not exist." noindex>
+  <h1 class="text-4xl font-semibold tracking-tight">There's nothing on this side</h1>
+  <p class="mt-3 max-w-xl text-ink-2">This page doesn't exist here. If you were looking for the admin page: this install is read-only, so it has none. Setting a password switches it on.</p>
+  <div class="rw-actions mt-7">
+    <a class="rw-btn rw-btn--primary" href={href('/')}>See what's playing</a>
+    <a class="rw-btn rw-btn--plain" href={href('/setup/#login')}>How to add a login</a>
+  </div>
+</Layout>

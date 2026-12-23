@@ -1,0 +1,32 @@
+---
+// A record player, 400 × 400. The record's centre is (178, 208); the arm turns around (352, 58) and is drawn hanging
+// straight down, so its rotation is all lib/turntable.ts has to set.
+const grooves = [150, 141, 133, 124, 116, 107, 99, 90, 82, 74];
+---
+<svg class="deck block h-auto w-full" viewBox="0 0 400 400" aria-hidden="true" data-turntable>
+  <defs>
+    <clipPath id="label"><circle cx="178" cy="208" r="61" /></clipPath>
+    <linearGradient id="sheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset=".2" stop-color="#fff" stop-opacity="0" /><stop offset=".38" stop-color="#fff" stop-opacity=".13" />
+      <stop offset=".5" stop-color="#fff" stop-opacity="0" /><stop offset=".64" stop-color="#fff" stop-opacity=".1" /><stop offset=".8" stop-color="#fff" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <rect class="deck__plinth" x=".5" y=".5" width="399" height="399" rx="28" />
+  <circle class="deck__felt" cx="178" cy="208" r="166" />
+  <g data-record>
+    <circle cx="178" cy="208" r="158" fill="#121212" />
+    {grooves.map((r) => <circle cx="178" cy="208" r={r} fill="none" stroke="#fff" stroke-opacity=".055" />)}
+    <circle class="deck__label" cx="178" cy="208" r="62" />
+    <image data-cover x="117" y="147" width="122" height="122" clip-path="url(#label)" preserveAspectRatio="xMidYMid slice" />
+    <circle cx="178" cy="208" r="61.5" fill="none" stroke="#000" stroke-opacity=".35" />
+  </g>
+  <circle cx="178" cy="208" r="158" fill="url(#sheen)" />
+  <circle cx="178" cy="208" r="3.4" fill="#e8e8ea" />
+  <circle class="deck__pivot" cx="352" cy="58" r="23" opacity=".28" />
+  <g data-arm>
+    <path class="deck__arm" d="M352 30V228l-2 14" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+    <rect class="deck__pivot" x="342" y="22" width="20" height="16" rx="4" />
+    <rect class="deck__head" x="342" y="238" width="16" height="27" rx="3" />
+  </g>
+  <circle class="deck__pivot" cx="352" cy="58" r="10" />
+</svg>

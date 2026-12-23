@@ -5,8 +5,12 @@ import tailwindcss from '@tailwindcss/vite';
 import { houseDefaults } from '@robyrew/web-config/astro';
 import { themeBootstrap } from '@robyrew/web-config/theme-bootstrap';
 
-// The admin page is static: built here, served by the Python service under /admin/, and it talks to the service's
-// /admin/api/*. The service adds the headers a meta tag cannot carry (frame-ancestors, HSTS).
+// One static site, two homes:
+// - inside the image, served by the service itself: same origin, nothing to configure;
+// - on GitHub Pages (.github/workflows/pages.yml): PUBLIC_API is the address of a running service, SITE_BASE the
+//   repository's folder.
+const api = (process.env.PUBLIC_API || '').replace(/\/$/, '');
+const apiOrigin = api ? ` ${new URL(api).origin}` : '';
 
 // The pre-paint theme stamp is an inline script; its CSP hash is computed from the package's own string.
 /** @type {`sha256-${string}`} */
@@ -14,18 +18,18 @@ const bootstrapHash = `sha256-${createHash('sha256').update(themeBootstrap).dige
 
 export default defineConfig({
   ...houseDefaults,
-  site: process.env.PUBLIC_SITE_URL || 'https://now.spotify.robyrew.com',
-  base: '/admin',
+  site: process.env.SITE_URL || 'https://now-spotify.robyrew.com',
+  base: process.env.SITE_BASE || '/',
   output: 'static',
   build: { ...houseDefaults.build, inlineStylesheets: 'never' },
   security: {
     csp: {
       directives: [
         "default-src 'self'",
-        // Covers come from Spotify's image CDN.
-        "img-src 'self' https://i.scdn.co data:",
+        // Covers and pictures come from Spotify's image hosts; card.svg from the service.
+        `img-src 'self' data: https://*.scdn.co https://*.spotifycdn.com${apiOrigin}`,
         "font-src 'self'",
-        "connect-src 'self'",
+        `connect-src 'self'${apiOrigin}`,
         "object-src 'none'",
         "base-uri 'self'",
         "form-action 'self'",

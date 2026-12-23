@@ -4,11 +4,13 @@
 **/__pycache__
 **/*.pyc
 .DS_Store
-admin/node_modules
-admin/dist
-admin/.astro
+site/node_modules
+site/dist
+site/.astro
 tests
 scripts
 docs
 data
 *.md
+compose.yaml
+fly.toml

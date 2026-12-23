@@ -11,13 +11,15 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from now import logs
 from now import observer as watching
 from now import record as records
 from now.crypto import Sealer
+from now.controls import ControlError
 from now.hub import Hub, SessionCheckFailed, SessionRefused, cookie_from
-from now.store import Store
+from now.store import Row, Store
 from tests.fakes import (EXPIRED, FLAKY, GOOD, LEAKY, FakeClient, FakeObserver, cluster, fake_sign_in, fake_username,
                          idle_cluster, until)
 
@@ -41,6 +43,15 @@ class ObserverOverridesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0].track.name, "Midnight City")
         self.assertEqual(observer.extras["context_description"], "Deep Focus")
         self.assertEqual(observer.devices[0].name, "Cosmin's iPhone")
+
+    async def test_reading_only_never_loads_the_commands(self) -> None:
+        self.assertFalse(hasattr(self.make(), "pause"))
+        self.assertTrue(hasattr(watching.controller_class(), "pause"))
+
+    async def test_an_idle_account_still_lists_its_devices(self) -> None:
+        observer = self.make()
+        observer._update_cluster({"timestamp": "1", "devices": cluster()["devices"]})
+        self.assertEqual([d.name for d in observer.devices], ["Cosmin's iPhone"])
 
     async def test_a_cluster_without_a_player_is_idle(self) -> None:
         observer = self.make()
@@ -85,6 +96,9 @@ class FakeHub:
         self.usernames.append((slot, username))
 
     def on_status(self, slot: int) -> None:
+        pass
+
+    def on_secret(self, slot: int, secret: str) -> None:
         pass
 
 
@@ -202,6 +216,7 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
 
     def put(self, hub: Hub, slot: int, *, playing: bool, at: float, title: str, ends: float | None = None) -> None:
         hub._watchers[slot] = watching.Watcher(slot, "x", hub)  # never started; makes the slot count as watched
+        hub._rows[slot] = Row(slot, b"", "session", "", "", "", None, None)
         fields = {k: "" for k in records.FIELDS} | {"playing": playing, "paused": False, "title": title, "account": slot}
         hub._records[slot] = records.Record(fields=fields, at=at, ends_at=ends)
 
@@ -226,22 +241,23 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
     async def test_add_checks_seals_and_watches(self) -> None:
         hub = self.hub()
         with self.assertRaises(ValueError):
-            await hub.add(1, "not a cookie")
+            await hub.add("not a cookie")
         with self.assertRaises(SessionRefused):
-            await hub.add(1, EXPIRED)
+            await hub.add(EXPIRED)
         with self.assertRaises(SessionCheckFailed):
-            await hub.add(1, f"sp_t=abc; sp_dc={FLAKY}")
-        added = await hub.add(1, f"sp_t=abc; sp_dc={GOOD}; sp_key=zzz")
-        self.assertEqual((added["slot"], added["username"]), (1, "cosmin"))
+            await hub.add(f"sp_t=abc; sp_dc={FLAKY}")
+        added = await hub.add(f"sp_t=abc; sp_dc={GOOD}; sp_key=zzz")
+        self.assertEqual((added["account"], added["username"], added["kind"]), (1, "cosmin", "session"))
         self.assertNotIn(GOOD, repr(hub.accounts()))
         self.assertNotIn(GOOD.encode(), self.db.read_bytes())
         await until(lambda: FakeObserver.instances and hub._watchers[1].status == "idle")
         self.assertEqual(len(FakeClient.instances), 1)  # the checked client is reused, not a second sign-in
         self.assertEqual(FakeClient.instances[0].cookie, f"sp_dc={GOOD}")
         self.assertTrue(hub.rename(1, "  Cosmin\n "))
-        self.assertEqual(hub.accounts()[0]["label"], "Cosmin")
+        again = await hub.add(GOOD)  # the same Spotify account keeps its place and its name
+        self.assertEqual((again["account"], again["label"]), (1, "Cosmin"))
         self.assertTrue(await hub.remove(1))
-        self.assertTrue(hub.accounts()[0]["empty"])
+        self.assertEqual(hub.accounts(), [])
         await hub.close()
 
     async def test_start_reseals_old_key_and_flags_unopenable_rows(self) -> None:
@@ -251,9 +267,80 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
         hub = self.hub(previous=old)
         await hub.start()
         self.assertEqual(Sealer(self.key).open(self.store.row(1).session, 1), ("sp_dc=" + GOOD, False))  # type: ignore[union-attr]
-        statuses = {a["slot"]: a.get("status") for a in hub.accounts()}
-        self.assertEqual(statuses[2], "locked")
+        self.assertEqual({a["account"]: a["status"] for a in hub.accounts()}[2], "locked")
         await until(lambda: hub._watchers[1].status == "idle")
+        await hub.close()
+
+    async def test_what_the_command_line_writes_is_noticed(self) -> None:
+        hub = self.hub()
+        with mock.patch("now.hub.SYNC_EVERY", 0.02):
+            await hub.start()
+            other = Store(self.db)  # the `now` command: its own connection to the same file
+            other.put(3, Sealer(self.key).seal("sp_dc=" + GOOD, 3), "cosmin", "Kitchen")
+            await until(lambda: 3 in hub._watchers and hub._watchers[3].connected)
+            other.set_label(3, "Living room")
+            await until(lambda: hub.accounts()[0]["name"] == "Living room")
+            self.assertEqual(len(FakeObserver.instances), 1)  # a new name does not reconnect
+            other.delete(3)
+            await until(lambda: not hub.accounts())
+            self.assertTrue(FakeClient.instances[0].closed)
+            other.close()
+            await hub.close()
+
+    async def test_accounts_from_the_environment(self) -> None:
+        hub = Hub(self.store, Sealer(self.key), env_sessions={1: GOOD, 2: "nonsense"}, env_names={1: "Mine"}, sign_in=fake_sign_in,
+                  username_of=fake_username, watcher_options={"observer_cls": FakeObserver})
+        await hub.start()
+        self.assertEqual([(a["account"], a["name"]) for a in hub.accounts()], [(1, "Mine")])
+        await until(lambda: hub.accounts()[0]["username"] == "cosmin")
+        await hub.close()
+        sealed = self.store.row(1).session  # type: ignore[union-attr]
+        again = Hub(self.store, Sealer(self.key), env_sessions={1: GOOD}, watcher_options={"observer_cls": FakeObserver}, sign_in=fake_sign_in, username_of=fake_username)
+        await again.start()
+        self.assertEqual(self.store.row(1).session, sealed)  # type: ignore[union-attr]
+        await again.close()
+
+    async def test_updates_tell_listeners_about_changes_only(self) -> None:
+        hub = self.hub()
+        self.put(hub, 1, playing=False, at=self.clock - 60, title="first")
+        updates = hub.updates()
+        self.assertEqual((await anext(updates))["now"]["title"], "first")  # type: ignore[index]
+        waiting = asyncio.ensure_future(anext(updates))
+        await asyncio.sleep(0.01)
+        self.assertFalse(waiting.done())
+        self.put(hub, 1, playing=True, at=self.clock, title="second", ends=self.clock + 100)
+        hub._changed()
+        self.assertEqual((await waiting)["now"]["title"], "second")
+        with mock.patch("now.hub.HEARTBEAT", 0.01):
+            self.assertIsNone(await anext(updates))
+        await updates.aclose()  # type: ignore[attr-defined]
+        self.assertEqual(hub._listeners, set())
+
+    async def test_commands_go_to_the_shown_account(self) -> None:
+        from spotapi.models.playback import PlayerState
+
+        hub = self.hub()
+        await hub.add(GOOD)
+        await until(lambda: hub._watchers[1].connected)
+        observer = FakeObserver.instances[0]
+        with self.assertRaises(ControlError) as caught:
+            await hub.control("pause", {})
+        self.assertEqual(caught.exception.code, "no_active_device")
+        raw = cluster()
+        observer.state = PlayerState.from_cluster(raw)
+        observer.devices = watching.devices_of(raw)
+        await observer.emit("state_update", None, observer.state)
+        self.assertEqual(await hub.control("volume", {"percent": 30}), 1)
+        await hub.control("play", {})
+        await hub.control("play", {"uri": "spotify:track:x"})
+        self.assertEqual(observer.sent, [("volume", 30), ("resume",), ("play", "spotify:track:x")])
+        player = await hub.player()
+        self.assertEqual((player["account"], player["devices"][0]["name"], player["devices"][0]["active"]), (1, "Cosmin's iPhone", True))
+        for error, code in ((ValueError(), "not_allowed_right_now"), (TimeoutError(), "no_confirmation_from_spotify"), (RuntimeError(LEAKY), "spotify_refused")):
+            observer.refuse = error
+            with self.assertRaises(ControlError) as caught:
+                await hub.control("next", {})
+            self.assertEqual(caught.exception.code, code)
         await hub.close()
 
     async def test_idle_ends_a_play(self) -> None:

@@ -1,0 +1,171 @@
+---
+import Layout from '../layouts/Layout.astro';
+import Code from '../components/Code.astro';
+import { SOURCE } from '../config';
+
+const places = [
+  { id: 'computer', label: 'My computer or a Raspberry Pi', note: 'Only you, or your home network' },
+  { id: 'domain', label: 'A server with my own domain', note: 'HTTPS is set up for you' },
+  { id: 'tunnel', label: 'At home, but public', note: 'Cloudflare Tunnel, no open ports' },
+  { id: 'panel', label: 'Dokploy, Coolify, Portainer', note: 'Or any host that runs an image' },
+];
+const variables = [
+  ['PUBLIC_URL', 'Your address, like https://now.example.com. Without it the service uses the address each visitor typed.'],
+  ['ADMIN_PASSWORD', 'Switches on the login, the player page and the control API.'],
+  ['SPOTIFY_SP_DC', 'An account, for hosts where you cannot type a command. More accounts: SPOTIFY_SP_DC_2 to _9. Names: SPOTIFY_NAME, SPOTIFY_NAME_2.'],
+  ['PUBLIC_CATALOGUE', 'off closes the search and lookup routes for visitors.'],
+  ['NOW_KEY', 'The key that encrypts the saved Spotify logins. Without it, one is made and kept next to the data.'],
+  ['OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_ALLOWED', 'Sign in with Logto, Authentik, Keycloak or another OpenID provider instead of a password.'],
+];
+const api: [string, [string, string][]][] = [
+  ['For anyone', [
+    ['GET /api/now', 'The song, playing or last played'],
+    ['GET /api/events', 'The same, pushed on every change'],
+    ['GET /card.svg', 'A picture for a README; ?theme=light'],
+    ['GET /play', 'Goes to the song on Spotify'],
+    ['GET /api/search?q=', 'Tracks, albums, artists, playlists, shows, episodes'],
+    ['GET /api/tracks/{id}', 'Also albums, artists, playlists, shows, episodes, users; and what is in them, like /api/albums/{id}/tracks'],
+    ['GET /api/lookup?url=', 'Whatever a Spotify link points to'],
+  ]],
+  ['With a login, by token', [
+    ['GET /api/player', 'Devices, queue, shuffle, repeat'],
+    ['POST /api/player/{command}', 'play, pause, next, previous, seek, volume, shuffle, repeat, transfer, queue'],
+    ['GET /api/me/liked', 'Liked songs. PUT and DELETE like and unlike'],
+    ['GET /api/me/top', 'Top tracks and artists; ?period=month, half-year or all'],
+    ['GET /api/me/recent, /api/me/library', 'What you played and saved'],
+    ['POST /api/me/playlists', 'Make a playlist; /api/me/playlists/{id}/tracks fills it'],
+  ]],
+];
+---
+
+<Layout title="Make your own now" description="Set up your own Spotify API and page: pick where it runs and copy the commands." current="setup">
+  <h1 class="max-w-3xl text-balance text-4xl font-semibold leading-[1.05] tracking-tight sm:text-5xl">Your own Spotify API, in three steps</h1>
+  <p class="mt-4 max-w-2xl text-lg text-ink-2">Pick where it should run and who may use it. The commands below change to match. A free Spotify account is enough, and you don't need a Spotify developer account.</p>
+
+  <form class="mt-10 grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]" data-choices>
+    <fieldset class="min-w-0">
+      <legend class="mb-3 font-semibold">Where should it run?</legend>
+      <div class="grid gap-2 sm:grid-cols-2">
+        {places.map((place, i) => (
+          <label class="flex cursor-pointer items-start gap-3 rounded-ctl-lg border border-hair bg-panel p-4 has-checked:border-accent has-checked:bg-accent-soft">
+            <input type="radio" name="place" value={place.id} checked={i === 0} class="mt-1 accent-accent" />
+            <span><span class="block font-medium leading-snug">{place.label}</span><span class="mt-0.5 block text-sm text-ink-3">{place.note}</span></span>
+          </label>
+        ))}
+      </div>
+      <div class="mt-4" data-domain hidden>
+        <label class="rw-label" for="domain">Your domain</label>
+        <input class="rw-field mt-1.5 w-full" id="domain" name="domain" placeholder="now.example.com" autocapitalize="none" autocomplete="off" spellcheck="false" />
+      </div>
+    </fieldset>
+    <fieldset class="min-w-0" id="login">
+      <legend class="mb-3 font-semibold">Who may use it?</legend>
+      <div class="grid gap-2">
+        <label class="flex cursor-pointer items-start gap-3 rounded-ctl-lg border border-hair bg-panel p-4 has-checked:border-accent has-checked:bg-accent-soft">
+          <input type="radio" name="access" value="read" checked class="mt-1 accent-accent" />
+          <span><span class="block font-medium">Read only</span><span class="mt-0.5 block text-sm text-ink-3">Anyone can see what's playing. There is no login anywhere, and nothing on the web can change your Spotify.</span></span>
+        </label>
+        <label class="flex cursor-pointer items-start gap-3 rounded-ctl-lg border border-hair bg-panel p-4 has-checked:border-accent has-checked:bg-accent-soft">
+          <input type="radio" name="access" value="login" class="mt-1 accent-accent" />
+          <span><span class="block font-medium">Read, plus a login for me</span><span class="mt-0.5 block text-sm text-ink-3">Adds a player page and a control API. You can also connect Spotify from the browser.</span></span>
+        </label>
+      </div>
+    </fieldset>
+  </form>
+
+  <ol class="mt-14 space-y-14">
+    <li>
+      <h2 class="text-2xl font-semibold tracking-tight">1. Start it</h2>
+      <p class="mt-2 max-w-2xl text-ink-2" data-start-text>You need <a class="text-accent underline underline-offset-3" href="https://docs.docker.com/get-started/get-docker/">Docker</a>. It runs on Intel, AMD and 64-bit ARM machines.</p>
+      <ol class="mt-3 max-w-2xl list-decimal space-y-1.5 pl-5 text-ink-2" data-start-list hidden></ol>
+      <div class="mt-4 max-w-3xl"><Code id="start" text={`docker run -d --name now --restart unless-stopped \\\n  -p 8080:8080 -v now-data:/data ghcr.io/robyrew/now`} /></div>
+      <div class="mt-4 max-w-3xl" data-password hidden>
+        <p class="mb-3 text-ink-2">Choose your password. The restart switches the login on.</p>
+        <Code text={`docker exec -it now now password\ndocker restart now`} />
+      </div>
+    </li>
+
+    <li>
+      <h2 class="text-2xl font-semibold tracking-tight">2. Connect your Spotify</h2>
+      <p class="mt-2 max-w-2xl text-ink-2" data-connect-text>Spotify keeps you logged in with a cookie called <code>sp_dc</code>. The service uses it the way Spotify's own web player does.</p>
+      <ol class="mt-4 max-w-2xl list-decimal space-y-2 pl-5 text-ink-2">
+        <li>Open a private window, go to <a class="text-accent underline underline-offset-3" href="https://open.spotify.com" target="_blank" rel="noreferrer">open.spotify.com</a> and log in.</li>
+        <li>Press <kbd class="rounded-md border border-hair bg-panel px-1.5 font-mono text-xs">F12</kbd> (on a Mac <kbd class="rounded-md border border-hair bg-panel px-1.5 font-mono text-xs">⌥⌘I</kbd>). In Chrome, Edge and Brave open <strong>Application</strong>, in Firefox and Safari <strong>Storage</strong>. Then <strong>Cookies</strong>, <strong>open.spotify.com</strong>.</li>
+        <li>Copy the value of <code>sp_dc</code>.</li>
+        <li data-paste-step>Run this and paste it. It stays hidden while you do.</li>
+      </ol>
+      <div class="mt-4 max-w-3xl" data-add><Code text="docker exec -it now now add" /></div>
+      <p class="mt-4 max-w-2xl text-ink-2">Close the private window <strong>without logging out</strong>, because logging out ends that session. Repeat this for every account you want to show, up to nine. The first one that's playing is shown.</p>
+    </li>
+
+    <li>
+      <h2 class="text-2xl font-semibold tracking-tight">3. Use it</h2>
+      <p class="mt-2 max-w-2xl text-ink-2">Your page is at <code data-your="">http://localhost:8080</code>, and your API right behind it.</p>
+      <div class="mt-4 max-w-3xl"><Code id="use" text="curl http://localhost:8080/api/now" /></div>
+      <div class="mt-4 max-w-3xl" data-token hidden>
+        <p class="mb-3 text-ink-2">To control the player from scripts, shortcuts or your home automation, make a token:</p>
+        <Code id="control" />
+      </div>
+    </li>
+  </ol>
+
+  <section class="mt-20" aria-labelledby="api">
+    <h2 id="api" class="text-2xl font-semibold tracking-tight">Everything the API has</h2>
+    <p class="mt-2 max-w-2xl text-ink-2">Your install describes itself at <code>/openapi.json</code>, which most API tools can import.</p>
+    <div class="mt-6 grid grid-cols-1 gap-8 lg:grid-cols-2">
+      {api.map(([title, routes]) => (
+        <div class="min-w-0">
+          <h3 class="font-semibold">{title}</h3>
+          <dl class="mt-3 divide-y divide-hair-soft border-y border-hair-soft">
+            {routes.map(([route, what]) => (<div class="py-3"><dt><code>{route}</code></dt><dd class="mt-1 text-sm text-ink-2">{what}</dd></div>))}
+          </dl>
+        </div>
+      ))}
+    </div>
+  </section>
+
+  <section class="mt-20 max-w-3xl" aria-labelledby="more">
+    <h2 id="more" class="text-2xl font-semibold tracking-tight">Good to know</h2>
+    <div class="mt-5 space-y-3">
+      <details class="rw-disclosure">
+        <summary>Put the page on GitHub Pages</summary>
+        <div class="rw-disclosure__body space-y-3 text-ink-2">
+          <p>The page is static, so GitHub can host it for free while it reads your API. Your service has to be reachable over HTTPS.</p>
+          <ol class="list-decimal space-y-1.5 pl-5">
+            <li><a class="text-accent underline underline-offset-3" href={`${SOURCE}/fork`}>Fork the repository</a>.</li>
+            <li>In your fork, under Settings, Pages, choose <strong>GitHub Actions</strong> as the source.</li>
+            <li>Under Settings, Secrets and variables, Actions, Variables, add <code>NOW_API</code> with your service's address.</li>
+            <li>Under Actions, run <strong>Website on GitHub Pages</strong>.</li>
+          </ol>
+        </div>
+      </details>
+      <details class="rw-disclosure">
+        <summary>Settings</summary>
+        <div class="rw-disclosure__body text-ink-2">
+          <p>All optional. Pass them with <code>-e NAME=value</code>, or in the <code>.env</code> file next to <code>compose.yaml</code>.</p>
+          <dl class="mt-3 divide-y divide-hair-soft">{variables.map(([name, what]) => (<div class="py-3"><dt><code>{name}</code></dt><dd class="mt-1 text-sm">{what}</dd></div>))}</dl>
+        </div>
+      </details>
+      <details class="rw-disclosure">
+        <summary>Update, back up, remove</summary>
+        <div class="rw-disclosure__body space-y-3 text-ink-2">
+          <p>Everything lives in the <code>now-data</code> volume, so the container can be replaced at any time.</p>
+          <Code text={`docker pull ghcr.io/robyrew/now && docker rm -f now\n# then run the command from step 1 again`} />
+          <p>With Compose: <code>docker compose pull && docker compose up -d</code>. To remove it with all its data: <code>docker rm -f now && docker volume rm now-data</code>.</p>
+        </div>
+      </details>
+      <details class="rw-disclosure">
+        <summary>Is this allowed, and is it safe?</summary>
+        <div class="rw-disclosure__body space-y-3 text-ink-2">
+          <p>It's unofficial. Through <a class="text-accent underline underline-offset-3" href="https://github.com/Aran404/SpotAPI">SpotAPI</a> it talks to Spotify like the web player does, which Spotify's terms don't cover. Spotify could change something and break it, or act against an account.</p>
+          <p><code>sp_dc</code> is as good as being logged in, so treat it like a password. It is encrypted before it's saved, never shown again and never logged. Only connect accounts that are yours, or whose owner agreed.</p>
+          <p>Prefer Spotify's official way? With Premium you can use your own Spotify app instead: <code>docker exec -it now now add --app</code>. It covers the player, not your library, and notices a new song within ten seconds rather than at once.</p>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <script>
+    import '../setup';
+  </script>
+</Layout>

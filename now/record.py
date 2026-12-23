@@ -1,7 +1,7 @@
-"""The record player's fields for one account, built from its Spotify Connect state.
+"""What one account is playing: the fields /api/now answers with, built from its Spotify player state.
 
-The fields and their rules follow `.github/profile/data.py` in RobyRew/RobyRew (`spotify_observe` and its helpers), so
-the deck reads the same whether its Spotify part comes from this service or from the profile's own workflow.
+The first eighteen fields and their rules follow `.github/profile/data.py` in RobyRew/RobyRew, whose record player reads
+them; `progress_ms` and `duration_ms` were added for the website's progress bar.
 
 A snapshot taken every few minutes ages out by itself; a record kept by an always-on observer does not. So `shown()`
 decides at read time whether a record still counts as playing or paused:
@@ -25,7 +25,8 @@ PLAY_SEARCH = "https://open.spotify.com/search/{q}"
 CONTEXT_KINDS = {"album": "Album", "playlist": "Playlist", "artist": "Radio", "collection": "Library", "show": "Podcast"}
 CONTEXT_NAMES = {"collection": "Liked Songs", "playlist": "A playlist", "artist": "Artist radio", "show": "A podcast"}
 
-# The record player's fields, in the order data.py writes them. Nothing else leaves the service.
+# Stored with a record and sent by /api/now. PROGRESS is worked out when it is asked for.
+PROGRESS = ("progress_ms", "duration_ms")
 FIELDS = (
     "playing", "paused", "title", "artist", "cover", "context", "context_kind", "device", "device_type", "user",
     "platform", "when", "account", "song_url", "artist_url", "context_url", "user_url", "play_url",
@@ -42,9 +43,15 @@ class Record:
     ends_at: float | None = None
     """Epoch seconds when the track would end if it keeps playing; None when not playing."""
     track_uri: str = field(default="", compare=False)
+    position_ms: int = field(default=0, compare=False)
+    """Where the track was at `seen`."""
+    duration_ms: int = field(default=0, compare=False)
+    seen: float = field(default=0.0, compare=False)
+    speed: float = field(default=1.0, compare=False)
 
     def to_json(self) -> dict[str, Any]:
-        return {"fields": self.fields, "at": self.at, "ends_at": self.ends_at, "track_uri": self.track_uri}
+        return {"fields": self.fields, "at": self.at, "ends_at": self.ends_at, "track_uri": self.track_uri,
+                "position_ms": self.position_ms, "duration_ms": self.duration_ms, "seen": self.seen, "speed": self.speed}
 
     @classmethod
     def from_json(cls, value: dict[str, Any]) -> Record | None:
@@ -57,6 +64,10 @@ class Record:
             at=float(value["at"]),
             ends_at=float(ends) if isinstance(ends, (int, float)) else None,
             track_uri=str(value.get("track_uri") or ""),
+            position_ms=int(value.get("position_ms") or 0),
+            duration_ms=int(value.get("duration_ms") or 0),
+            seen=float(value.get("seen") or 0),
+            speed=float(value.get("speed") or 1),
         )
 
 
@@ -156,7 +167,9 @@ def build(state: Any, devices: Any, extras: dict[str, str], *, slot: int, label:
         "user_url": f"https://open.spotify.com/user/{urllib.parse.quote(username)}" if username else "",
         "play_url": song or PLAY_SEARCH.format(q=urllib.parse.quote(f"{title} {artist}".strip())),
     }
-    return Record(fields=fields, at=at, ends_at=ends_at, track_uri=track.uri)
+    return Record(fields=fields, at=at, ends_at=ends_at, track_uri=track.uri, seen=now,
+                  position_ms=int(getattr(state, "position_ms", 0) or 0), duration_ms=int(getattr(state, "duration_ms", 0) or 0),
+                  speed=float(getattr(state, "playback_speed", 1.0) or 1.0))
 
 
 def shown(record: Record, now: float | None = None) -> dict[str, Any]:
@@ -169,6 +182,9 @@ def shown(record: Record, now: float | None = None) -> dict[str, Any]:
         fields["when"] = iso_minute(record.ends_at)
     if fields.get("paused") and now - record.at > PAUSED_FOR:
         fields["paused"] = False
+    elapsed = max(0.0, now - record.seen) * 1000 * record.speed if record.fields.get("playing") else 0
+    fields["progress_ms"] = min(record.duration_ms, int(record.position_ms + elapsed))
+    fields["duration_ms"] = record.duration_ms
     return fields
 
 
