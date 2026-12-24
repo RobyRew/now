@@ -11,8 +11,8 @@ docker exec -it now now add`;
 ---
 
 <Layout title="now: what's playing on Spotify" description="What is playing on Spotify right now, as a page and as an API you can run yourself." current="live">
-  <section class="grid grid-cols-1 items-center gap-8 sm:gap-10 md:grid-cols-[minmax(0,5fr)_minmax(0,6fr)] md:gap-14" aria-live="polite">
-    <div class="mx-auto w-full max-w-[21rem] md:max-w-none"><Turntable /></div>
+  <section class="grid grid-cols-1 items-center gap-8 sm:gap-10 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:gap-10" aria-live="polite">
+    <div class="-mx-2 lg:-ml-8 lg:mr-0"><Turntable /></div>
     <div class="min-w-0">
       <p class="flex items-center gap-2 text-sm font-medium text-ink-2"><span class="rw-dot" data-dot></span><span data-status>Connecting</span></p>
       <h1 class="mt-3 text-balance text-4xl font-semibold leading-[1.05] tracking-tight sm:text-5xl" data-title>&nbsp;</h1>

@@ -66,6 +66,25 @@ page speaks to it with the messages Spotify's iFrame API script sends, so no for
 session; `frame-src` allows only open.spotify.com. Spotify's Web Playback SDK would give whole songs without the cookie
 question, but needs Premium and an own Spotify app. SpotAPI has no audio, and the encrypted streams are left alone.
 
+## The turntable
+
+The record player on the live page (`site/src/deck/`) is a small WebGL 2 renderer of its own, without a library. Its
+shapes are measured like a real deck: a 12-inch record in the middle, an arm of 230 mm that overhangs the spindle by
+15 mm, and a cartridge bent by 22°.
+
+- **Rays for the light.** Shapes are drawn as triangles; reflections and soft shadows are traced from each pixel to the
+  lamps of a room (a window, a strip light, a bulb), the arm, the platter and the wood. A groove mirrors light far across
+  itself and hardly along itself, which gives a record its two bright wedges.
+- **Only what moves is drawn anew.** Matt surfaces are painted once, refined an eighth of the picture per frame, and
+  projected back onto the shapes. Reflections in the record add up over a few frames. Before this split a frame took
+  about 90 ms on an M1 at 1156 × 964; after it, 12 to 19 ms.
+- **The record is bent.** Its surface is lifted by up to 6 mm in three waves (`warp()`), so the light sways once a turn
+  and the needle rides up and down. Arm and needle are a weight on a spring; the platter needs a moment to start and stop.
+- **Every song has its own grooves**, made from its title: loud and quiet parts as rings, the beat as spokes.
+- **It stops when it can.** Nothing is drawn while the page is hidden, the deck is scrolled away or nothing moves. With
+  reduced motion it's a still picture. When frames come late it draws coarser, and tries to be finer again later.
+- **Without WebGL 2 or a graphics chip** a flat SVG drawing is shown (`site/src/lib/drawing.ts`).
+
 ## What is stored
 
 One SQLite file on the `/data` volume: accounts, settings, token hashes. Spotify logins are sealed with AES-256-GCM, the

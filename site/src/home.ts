@@ -6,7 +6,7 @@ import { Turntable } from './lib/turntable';
 const $ = <T extends Element = HTMLElement>(selector: string): T => document.querySelector<T>(selector)!;
 const text = (selector: string, value: string): void => void ($(selector).textContent = value);
 
-const table = new Turntable($<SVGSVGElement>('[data-turntable]'));
+const table = new Turntable($('[data-turntable]'));
 let accounts = -1; // not known yet
 let shown = '';
 
@@ -46,7 +46,7 @@ function render({ now, live }: Answer): void {
   link('[data-user]', now.user_url);
   text('[data-user]', now.user);
   document.title = `${now.title} · ${now.artist}`;
-  table.setCover(now.cover);
+  table.setSong(`${now.title} ${now.artist}`, now.cover);
   tintFrom(now.cover);
   progress.set(now);
   if (!now.playing && !now.paused) table.set(false, null);
