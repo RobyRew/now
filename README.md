@@ -1,7 +1,8 @@
 # now
 
-Your own Spotify API and page. See what's playing the moment it changes, search Spotify, and control your player from
-the web or from scripts. A free Spotify account is enough, and you don't need a Spotify developer account.
+Your own Spotify API and page. See what's playing the moment it changes, search Spotify, and use your player, library
+and playlists from the web or from scripts. A free Spotify account is enough, and you don't need a Spotify developer
+account.
 
 **Live:** https://now-spotify.robyrew.com · **Setup guide, with the commands for your case:** https://now-spotify.robyrew.com/setup/
 
@@ -39,6 +40,8 @@ For anyone, on every install:
 | `GET /api/search?q=` | tracks, albums, artists, playlists; `type=` adds shows and episodes |
 | `GET /api/tracks/{id}` | also `albums`, `artists`, `playlists`, `shows`, `episodes`, `users`; `?full=1` for everything Spotify sends |
 | `GET /api/albums/{id}/tracks` | also `playlists/{id}/tracks`, `artists/{id}/top-tracks`, `/albums`, `/related`, `shows/{id}/episodes` |
+| `GET /api/tracks/{id}/radio` | also for albums and artists; `tracks/{id}/credits`, `/similar`, `/preview` (a 30-second clip), `playlists/{id}/recommended` |
+| `GET /api/charts` | Spotify's chart playlists |
 | `GET /api/lookup?url=` | whatever a Spotify link points to |
 
 With a login. Make a token on the player page or with `now token "My shortcut"`:
@@ -51,13 +54,26 @@ curl -X POST https://now.example.com/api/player/volume -H "Authorization: Bearer
 
 | | |
 |---|---|
-| `GET /api/player` | what plays, the devices, the queue, shuffle, repeat |
-| `POST /api/player/{command}` | `play` (`uri`), `pause`, `next`, `previous`, `seek` (`position_ms`), `volume` (`percent`), `shuffle` (`on`), `repeat` (`mode`), `transfer` (`device`), `queue` (`uri`) |
-| `GET /api/me/liked`, `/library`, `/top`, `/recent` | your library; `PUT` and `DELETE /api/me/liked` with `uris` |
-| `POST /api/me/playlists` | make a playlist (`name`); `POST` and `DELETE .../{id}/tracks` with `uris` |
+| `GET /api/player` | what plays, the devices, the queue, shuffle, repeat, the sleep timer |
+| `GET /api/player/events` | the same as server-sent events (`player`), on every change |
+| `POST /api/player/{command}` | `play` (`uri`, `track`, `position_ms`, `device`), `pause`, `toggle`, `next`, `previous`, `restart`, `seek` (`position_ms`), `volume` (`percent`), `shuffle` (`on`), `repeat` (`mode`), `transfer` (`device`), `sleep` (`seconds`) |
+| the queue | `POST /api/player/queue` (`uri`), `unqueue` (`uid`), `arrange-queue` (`uids`), `clear-queue` |
+| `GET /api/me/library`, `/liked`, `/top`, `/recent` | your library, with `q`, `filter`, `order` and `folder`; `PUT` and `DELETE` with `uris` save and remove |
+| `/api/me/playlists` | `GET` lists them, `POST` makes one (`name`); `.../{id}` reads, `PATCH`es and `DELETE`s it; `.../{id}/tracks` adds, moves and removes songs |
+| `GET /api/me/lyrics/{id}`, `/transcript/{id}` | a song's lyrics with their times, a podcast's transcript |
+
+A command answers when the player shows the change. With `?wait=0` it answers as soon as Spotify has accepted it, which
+is what the player page does.
 
 `?account=2` picks one of several accounts. Without it, commands go to the one `/api/now` shows. Each install describes
 its own API at `/openapi.json`.
+
+## Hearing music in the browser
+
+The player page starts music on your Spotify devices. "This browser" is one of the choices: it loads Spotify's own
+embedded player, which plays whole songs when that browser is logged in at open.spotify.com and allows Spotify's
+cookies inside other sites, and 30-second previews otherwise. Spotify's web player, open in a tab, shows up as a device
+as well. This service itself never fetches or passes on audio.
 
 ## Commands
 

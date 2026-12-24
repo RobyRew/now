@@ -1,7 +1,8 @@
 # How now is built
 
 Version 1 (2026-11-26) was a private helper for one GitHub profile. Version 2 (2026-12-23) turned it into something
-anyone can run. This is what was decided and why.
+anyone can run. 2.1 (2026-12-24) made the player page answer at once and gave it the library, playlists, search and
+lyrics. This is what was decided and why.
 
 ## Shape
 
@@ -41,6 +42,30 @@ Search and lookups use SpotAPI's anonymous access. A visitor's search never touc
 opens at the first question and closes after 15 idle minutes; answers are kept for 10 minutes. `simple.py` turns
 Spotify's nested answers (70 KB for one track) into flat ones, and `?full=1` skips that.
 
+Search opens slowly the first time (3 seconds), so the connection is also opened when somebody opens the player page,
+and kept for as long as they have it open.
+
+## The player page
+
+Up to 2.0 a click waited for Spotify's confirmation, then 350 ms, then for a second question, before anything changed
+on the screen. SpotAPI's typed commands wait for that confirmation for up to 10 seconds.
+
+- **The screen first.** `site/src/player/control.ts` lays what was asked for over the last state from Spotify. The
+  layer goes away when the real state shows it, when Spotify refuses, or after 6 seconds (12 for the queue).
+- **Commands with `?wait=0`** return when Spotify accepted them (`Controller.straight`). They go out one after the
+  other, and only the last of several volume or position changes is sent.
+- **The state is pushed** over `/api/player/events`, which checks the session or token again at every event.
+- **Names for the queue.** Spotify sends a player's songs as bare URIs. The names, artists and covers come from one
+  question for all of them (`DECORATE_CONTEXT_TRACKS`), kept per account. Before, songs without a name were dropped and
+  the queue stayed empty.
+- **After a transfer** SpotAPI keeps sending commands to the device it moved to, also when the music has moved on.
+  `Controller._settle` clears that.
+
+**Sound in the browser** is Spotify's embedded player in a frame (`site/src/player/here.ts`), created on a click. The
+page speaks to it with the messages Spotify's iFrame API script sends, so no foreign script runs next to the admin
+session; `frame-src` allows only open.spotify.com. Spotify's Web Playback SDK would give whole songs without the cookie
+question, but needs Premium and an own Spotify app. SpotAPI has no audio, and the encrypted streams are left alone.
+
 ## What is stored
 
 One SQLite file on the `/data` volume: accounts, settings, token hashes. Spotify logins are sealed with AES-256-GCM, the
@@ -59,4 +84,4 @@ are dropped, because its messages and URLs can carry a cookie or a token.
 
 ## Not included
 
-Lyrics, previews and downloads, which SpotAPI can also fetch, and anything that changes the Spotify account itself.
+Downloads, and anything that changes the Spotify account itself: password, profile, sessions, blends, following people.

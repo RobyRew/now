@@ -27,6 +27,36 @@ body {
 .bar { height: 4px; border-radius: 2px; background: var(--rw-fill-3); overflow: hidden; }
 .bar > span { display: block; height: 100%; width: 100%; border-radius: inherit; background: var(--rw-ok); transform-origin: 0 50%; transform: scaleX(var(--done, 0)); }
 
+/* Lists of the player page: songs, playlists, albums. */
+.rows { margin: .5rem -.5rem 0; }
+.row { display: flex; align-items: center; gap: .125rem; padding-right: .25rem; border-radius: .625rem; content-visibility: auto; contain-intrinsic-size: auto 3.75rem; }
+.row[hidden] { display: none; }
+.row__main { display: flex; flex: 1; align-items: center; gap: .75rem; min-width: 0; padding: .5rem; border-radius: inherit; text-align: start; }
+.row__name { display: block; overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.row__sub { display: block; overflow: hidden; color: var(--ink-3); font-size: .875rem; text-overflow: ellipsis; white-space: nowrap; }
+.row[data-current] .row__name { color: var(--accent); }
+@media (hover: hover) { .row:hover { background: var(--rw-fill); } }
+
+/* Results of the search before, until the new ones are here. */
+[data-old] > :not([data-own]) { opacity: .45; transition: opacity .15s; }
+
+/* No picture: the plain square, without the browser's sign for a broken one. */
+img:not([src]) { content: url('data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='); }
+
+[aria-pressed='true'] > .heart { fill: currentColor; }
+
+.lyrics { height: min(70vh, 40rem); overflow-y: auto; overscroll-behavior: contain; position: relative; padding-block: 1rem 40vh; }
+.lyric { display: block; width: fit-content; padding: .3rem 0; color: var(--ink); font-size: clamp(1.25rem, 2.6vw, 1.625rem); font-weight: 600; line-height: 1.3; text-align: start; text-wrap: balance; }
+button.lyric { color: var(--ink-3); transition: color .2s; }
+button.lyric:is([data-now], :hover) { color: var(--ink); }
+
+/* On a phone the controls follow the lists in a bar at the bottom. */
+.playbar { position: fixed; inset: auto .75rem calc(env(safe-area-inset-bottom, 0px) + .75rem); z-index: 40; display: none; align-items: center; gap: .25rem; padding: .4rem .5rem .4rem .4rem; border-radius: 1.1rem; }
+@media (max-width: 63.99rem) {
+  .playbar[data-away] { display: flex; }
+  body:has([data-view='admin']:not([hidden])) footer { padding-bottom: 6rem; }
+}
+
 /* A command or an answer to copy (components/Code.astro). */
 .code { position: relative; border: 1px solid var(--hair); border-radius: var(--rw-r-ctl-lg); background: var(--ground-2); }
 .code pre { margin: 0; padding: .875rem 1rem; padding-right: 5.5rem; overflow-x: auto; font: 400 .8125rem/1.6 var(--g-mono); color: var(--ink); white-space: pre; tab-size: 2; }
@@ -38,6 +68,6 @@ body {
 
 code:not(pre code) { font: 500 .875em var(--g-mono); color: var(--ink); overflow-wrap: anywhere; }
 
-section[aria-labelledby], fieldset[id] { scroll-margin-top: 6rem; }
+section[aria-labelledby], fieldset[id], [data-controls] { scroll-margin-top: 6rem; }
 
 :where(a, button, input, summary, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

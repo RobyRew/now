@@ -32,7 +32,8 @@ export class Progress {
   constructor(private readonly draw: (ms: number, song: Now) => void) {
     setInterval(() => { if (this.song?.playing && document.visibilityState === 'visible') this.tick(); }, 1000);
   }
-  set(song: Now | null): void { this.song = song; this.at = performance.now(); this.from = song?.progress_ms ?? 0; this.tick(); }
+  /** `at` is the performance.now() at which song.progress_ms was true. */
+  set(song: Now | null, at = performance.now()): void { this.song = song; this.at = at; this.from = song?.progress_ms ?? 0; this.tick(); }
   private tick(): void {
     if (!this.song) return;
     const ms = this.from + (this.song.playing ? performance.now() - this.at : 0);

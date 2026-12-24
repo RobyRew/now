@@ -30,6 +30,8 @@ export default defineConfig({
         `img-src 'self' data: https://*.scdn.co https://*.spotifycdn.com${apiOrigin}`,
         "font-src 'self'",
         `connect-src 'self'${apiOrigin}`,
+        // Spotify's own embedded player, loaded when somebody asks to hear something in the browser.
+        'frame-src https://open.spotify.com',
         "object-src 'none'",
         "base-uri 'self'",
         "form-action 'self'",
