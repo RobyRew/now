@@ -120,20 +120,28 @@ class FakeObserver:
         self.controller_id = "f" * 40
         self.is_ready = False
         self.sent: list[tuple[Any, ...]] = []
+        self.unconfirmed: list[str] = []
+        self.sleep_timer_remaining: float | None = None
         self.refuse: BaseException | None = None
         FakeObserver.instances.append(self)
 
     def __getattr__(self, name: str) -> Any:
         """Player's commands, noted instead of sent."""
-        if name not in ("play", "pause", "resume", "next", "previous", "seek", "volume", "shuffle", "repeat", "transfer", "add_to_queue"):
+        if name not in ("play", "play_liked", "pause", "resume", "toggle", "restart", "next", "previous", "seek", "volume", "shuffle", "repeat",
+                        "transfer", "add_to_queue", "set_queue", "clear_queue", "sleep_timer"):
             raise AttributeError(name)
 
-        async def command(*args: Any) -> None:
+        async def command(*args: Any, **options: Any) -> None:
             if self.refuse is not None:
                 raise self.refuse
-            self.sent.append((name, *args))
+            given = {k: v for k, v in options.items() if v}
+            self.sent.append((name, *args, given) if given else (name, *args))
 
         return command
+
+    async def straight(self, name: str, *args: Any, **options: Any) -> None:
+        self.unconfirmed.append(name)
+        await getattr(self, name)(*args, **options)
 
     def add_listener(self, callback: Any, name: str) -> None:
         self.listeners.setdefault(name, []).append(callback)
@@ -211,6 +219,28 @@ def web_player(*, playing: bool = True, title: str = "Teardrop", progress: int =
     }
 
 
+class FakeNames:
+    """Catalogue(session).queries, answering what songs are called the way Spotify does."""
+
+    asked: list[list[str]] = []
+
+    def __init__(self, session: Any = None) -> None:
+        self.queries = self
+
+    async def __aenter__(self) -> FakeNames:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        pass
+
+    async def query(self, operation: str, variables: dict[str, Any]) -> dict[str, Any]:
+        FakeNames.asked.append(variables["uris"])
+        return {"tracks": [{"__typename": "Track", "uri": uri, "name": f"Song {uri[-1]}", "duration": {"totalMilliseconds": 200_000},
+                            "artists": {"items": [{"uri": "spotify:artist:a", "profile": {"name": "Band"}}]},
+                            "albumOfTrack": {"name": "Album", "uri": "spotify:album:b", "coverArt": {"sources": [{"url": "https://i.scdn.co/image/c", "width": 300}]}}}
+                           for uri in variables["uris"]]}
+
+
 class FakeCatalogue:
     """SpotAPI's anonymous Catalogue, with one song in it."""
 
@@ -236,7 +266,17 @@ class FakeCatalogue:
             raise HTTPError("no such track", status_code=404)
         return self.TRACK
 
-    get_album = get_artist = get_playlist = get_podcast = get_podcast_episode = get_profile = get_track
+    get_album = get_artist = get_playlist = get_podcast = get_podcast_episode = get_audiobook = get_profile = get_track
+
+    async def get_artist_top_tracks(self, uri: str) -> list[dict[str, Any]]:
+        return [{"uri": self.TRACK["uri"], "name": "Midnight City", "playcount": "1627572644", "duration": {"total_milliseconds": 243960}}]
+
+    @property
+    def queries(self) -> FakeNames:
+        return FakeNames()
+
+    async def get_track_credits(self, uri: str) -> dict[str, Any]:
+        return {"uri": uri, "contributors": [{"name": "Anthony Gonzalez", "role": "Writer", "uri": None, "role_group": {"name": "Composition"}}]}
 
     async def get_album_tracks(self, uri: str) -> Any:
         for _ in range(3):

@@ -18,12 +18,15 @@ from contextlib import aclosing
 from typing import Any
 
 from spotapi import Catalogue as Source
+from spotapi.embeds import get_embed
+from spotapi.operations import Operations
 from spotapi.serialization import to_dict
 from spotapi.types import HTTPError, SpotAPIError
 
 from .controls import ControlError
 from .observer import describe
-from .simple import simple
+from .record import open_url
+from .simple import simple, snake
 
 log = logging.getLogger("now")
 
@@ -32,9 +35,18 @@ KEEP, KEPT = 10 * 60, 256
 PER_MINUTE = 60
 TIMEOUT = 25
 LIMIT_MAX = 200
-KINDS = {"tracks": "track", "albums": "album", "artists": "artist", "playlists": "playlist", "shows": "show", "episodes": "episode", "users": "user"}
-SEARCH_KINDS = {"track": "tracks", "album": "albums", "artist": "artists", "playlist": "playlists", "show": "podcasts", "episode": "episodes"}
-LISTS = {("albums", "tracks"), ("playlists", "tracks"), ("artists", "top-tracks"), ("artists", "albums"), ("artists", "related"), ("shows", "episodes")}
+KINDS = {"tracks": "track", "albums": "album", "artists": "artist", "playlists": "playlist", "shows": "show", "episodes": "episode",
+         "audiobooks": "show", "users": "user"}
+SEARCH_KINDS = {"track": "tracks", "album": "albums", "artist": "artists", "playlist": "playlists", "show": "podcasts", "episode": "episodes",
+                "audiobook": "audiobooks", "user": "users"}
+LISTS = {
+    ("albums", "tracks"): "An album's songs", ("playlists", "tracks"): "A playlist's songs", ("artists", "top-tracks"): "An artist's most played songs",
+    ("artists", "albums"): "An artist's releases", ("artists", "related"): "Artists like this one", ("shows", "episodes"): "A podcast's episodes",
+    ("audiobooks", "chapters"): "An audiobook's chapters", ("tracks", "credits"): "Who performed, wrote and produced a song",
+    ("tracks", "similar"): "Albums for someone who likes this song", ("playlists", "recommended"): "Songs that would fit a playlist",
+    ("tracks", "radio"): "The radio playlist of a song", ("albums", "radio"): "The radio playlist of an album",
+    ("artists", "radio"): "The radio playlist of an artist",
+}
 _ID = re.compile(r"[A-Za-z0-9._%-]{1,80}")
 
 
@@ -71,8 +83,8 @@ async def take(pages: AsyncIterator[Any], limit: int) -> list[Any]:
 
 
 class Catalogue:
-    def __init__(self, source: Callable[[], Any] = Source, clock: Callable[[], float] = time.monotonic) -> None:
-        self._make, self._clock = source, clock
+    def __init__(self, source: Callable[[], Any] = Source, clock: Callable[[], float] = time.monotonic, embed: Callable[[str], Any] = get_embed) -> None:
+        self._make, self._clock, self._embed = source, clock, embed
         self._source: Any = None
         self._opening = asyncio.Lock()
         self._used = 0.0
@@ -109,6 +121,16 @@ class Catalogue:
                 self._source = source
                 self._closer = asyncio.create_task(self._close_when_idle(), name="now-catalogue-idle")
             return self._source
+
+    async def warm(self) -> None:
+        """Get the first question's connection out of the way, or keep the open one: somebody is about to ask."""
+        if self._source is not None:
+            self._used = self._clock()
+            return
+        try:
+            await self.search("a", ["track"], 1)
+        except ControlError as error:
+            log.info("the catalogue didn't open early (%s)", error.code)
 
     async def _close_when_idle(self) -> None:
         while self._clock() - self._used < IDLE_CLOSE:
@@ -147,7 +169,8 @@ class Catalogue:
         async def make() -> dict[str, Any]:
             source = await self._open()
             call = {"tracks": source.get_track, "albums": source.get_album, "artists": source.get_artist, "playlists": source.get_playlist,
-                    "shows": source.get_podcast, "episodes": source.get_podcast_episode, "users": source.get_profile}[group]
+                    "shows": source.get_podcast, "episodes": source.get_podcast_episode, "audiobooks": source.get_audiobook,
+                    "users": source.get_profile}[group]
             found = to_dict(await ask(call(uri)))
             return found if full else simple({"uri": uri, **found})
 
@@ -170,13 +193,46 @@ class Catalogue:
                     entries = await ask(_first(source.iter_podcast_episodes(uri), limit))
                 case ("artists", "top-tracks"):
                     entries = (await ask(source.get_artist_top_tracks(uri)))[:limit]
+                    return await _with_covers(source, [simple(entry) for entry in to_dict(list(entries)) if entry])
                 case ("artists", "related"):
                     entries = (await ask(source.get_related_artists(uri)))[:limit]
+                case ("audiobooks", "chapters"):
+                    entries = await ask(take(source.get_audiobook_chapters(uri), limit))
+                case ("tracks", "similar"):
+                    entries = await ask(source.get_similar_albums(uri, limit=min(limit, 50)))
+                case ("playlists", "recommended"):
+                    entries = await ask(source.get_playlist_recommendations(uri, limit=min(limit, 100)))
+                case ("tracks", "credits"):
+                    people = to_dict(await ask(source.get_track_credits(uri)))["contributors"]
+                    return [{"name": p["name"], "role": p["role"], "uri": p.get("uri") or "", "url": open_url(p.get("uri"))} for p in people][:limit]
+                case (_, "radio"):
+                    radio = await ask(source.get_radio(uri))
+                    entries = [await ask(source.get_playlist(radio.uri))] if radio is not None else []
                 case _:
                     raise ControlError("not_found", 404)
             return [simple(entry) for entry in to_dict(list(entries)) if entry]
 
         return await self._keep((uri, name, limit), make)
+
+    async def preview(self, id: str) -> dict[str, Any]:
+        """The clip Spotify publishes for a song, up to 30 seconds. Not every song has one."""
+        uri = _uri("tracks", id)
+
+        async def make() -> dict[str, Any]:
+            found = await ask(self._embed(uri))
+            return {"uri": uri, "title": found.name, "preview_url": found.preview_url}
+
+        return await self._keep((uri, "preview"), make)
+
+
+async def _with_covers(source: Any, songs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """An artist's top songs come with a title and a play count only: ask for the rest in one question."""
+    try:
+        answer = snake(await ask(source.queries.query(Operations.DECORATE_CONTEXT_TRACKS, {"uris": [song["uri"] for song in songs]})))
+    except ControlError:
+        return songs
+    known = {entry["uri"]: simple(entry) for entry in answer.get("tracks") or [] if isinstance(entry, dict) and entry.get("uri")}
+    return [{**known.get(song["uri"], song), "plays": song.get("plays")} for song in songs]
 
 
 async def _first(entries: AsyncIterator[Any], limit: int) -> list[Any]:
@@ -187,6 +243,18 @@ async def _first(entries: AsyncIterator[Any], limit: int) -> list[Any]:
             if len(out) >= limit:
                 break
     return out
+
+
+def charts() -> list[dict[str, str]]:
+    """Spotify's chart playlists that SpotAPI knows by name."""
+    found = [(c.key, c.name, f"spotify:playlist:{c.playlist_id}") for c in Source.list_charts()]
+    return [{"key": key, "title": name, "uri": uri, "url": open_url(uri)} for key, name, uri in found]
+
+
+def plain_id(id: str) -> str:
+    if not _ID.fullmatch(id):
+        raise ControlError("not_found", 404)
+    return id
 
 
 def _uri(group: str, id: str) -> str:

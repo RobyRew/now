@@ -5,11 +5,22 @@ SpotAPI returns everything Spotify sends (one track is 70 KB of JSON). `?full=1`
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .record import open_url
 
 COVER_WIDTH = 300
+
+
+_HUMP = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def snake(value: Any) -> Any:
+    """Spotify's own JSON with the key names SpotAPI's models use: albumOfTrack becomes album_of_track."""
+    if isinstance(value, dict):
+        return {_HUMP.sub("_", str(k)).lower(): snake(v) for k, v in value.items()}
+    return [snake(v) for v in value] if isinstance(value, (list, tuple)) else value
 
 
 def dig(value: Any, path: str, default: Any = None) -> Any:
@@ -92,7 +103,8 @@ def _playlist(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def _show(d: dict[str, Any]) -> dict[str, Any]:
-    return {"publisher": dig(d, "publisher.name") or "", "description": d.get("description") or "", "cover": image(dig(d, "cover_art.sources"))}
+    authors = ", ".join(a["name"] for a in d.get("authors_v2") or [] if a.get("name"))  # an audiobook is a show too
+    return {"publisher": dig(d, "publisher.name") or authors, "description": d.get("description") or "", "cover": image(dig(d, "cover_art.sources"))}
 
 
 def _episode(d: dict[str, Any]) -> dict[str, Any]:

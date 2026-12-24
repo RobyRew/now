@@ -27,7 +27,7 @@ from typing import Any
 import httpx2
 
 from . import record as records
-from .controls import ControlError
+from .controls import LIKED, ControlError
 from .observer import Hub, describe
 
 log = logging.getLogger("now")
@@ -40,6 +40,7 @@ CONTROL_SCOPE = f"{READ_SCOPE} user-modify-playback-state"
 PLAYING, IDLE, RESTING = 10, 30, 60
 RESTING_AFTER = 15 * 60
 ERROR_PAUSE = 60
+DEVICES_KEPT = 30  # seconds the device list is kept: it costs a request of the app's quota
 
 
 class AppError(Exception):
@@ -151,6 +152,7 @@ class AppWatcher:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._last: dict[str, Any] = {}
+        self._devices: tuple[float, list[dict[str, Any]]] = (0.0, [])
 
     @property
     def connected(self) -> bool:
@@ -252,19 +254,30 @@ class AppWatcher:
     async def player(self) -> dict[str, Any]:
         if not self.connected:
             raise ControlError("account_not_connected", 503)
-        response = await self._request("GET", "/me/player/devices")
-        found = response.json().get("devices", []) if response.status_code == 200 else []
+        asked, found = self._devices
+        if time.monotonic() - asked > DEVICES_KEPT:
+            response = await self._request("GET", "/me/player/devices")
+            found = response.json().get("devices", []) if response.status_code == 200 else []
+            self._devices = (time.monotonic(), found)
         return {
+            "uri": (self._last.get("item") or {}).get("uri") or "",
+            "context_uri": (self._last.get("context") or {}).get("uri") or "",
             "shuffle": self._last.get("shuffle_state") is True,
             "repeat": self._last.get("repeat_state") or "off",
             "devices": [{"id": d.get("id") or "", "name": d.get("name") or "", "type": (d.get("type") or "").lower(),
                          "active": d.get("is_active") is True, "volume": d.get("volume_percent")} for d in found if d.get("id")],
             "queue": [],
+            "sleep_seconds": None,
         }
 
-    async def control(self, action: str, args: dict[str, Any]) -> None:
+    async def control(self, action: str, args: dict[str, Any], *, wait: bool = True) -> None:
+        """Send one command. Spotify's API answers when it has taken it, so `wait` changes nothing here."""
         if not self.connected:
             raise ControlError("account_not_connected", 503)
+        if action in ("unqueue", "arrange-queue", "clear-queue", "sleep"):
+            raise ControlError("needs_web_session")
+        if action == "toggle":
+            action = "pause" if self._last.get("is_playing") else "play"
         method, path, options = _command(action, args)
         try:
             response = await self._request(method, path, **options)
@@ -282,16 +295,26 @@ class AppWatcher:
             raise ControlError("premium_required" if premium else "not_allowed_right_now", 403 if premium else 409)
         if response.status_code >= 300:
             raise ControlError("spotify_refused", 502)
+        self._devices = (0.0, [])
         asyncio.get_running_loop().call_later(0.7, self._wake.set)  # look again once Spotify has applied it
 
 
 def _command(action: str, args: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
     if action == "play":
-        uri = args.get("uri")
+        uri, on = args.get("uri"), {"params": {"device_id": args["device"]}} if args.get("device") else {}
         if not uri:
-            return "PUT", "/me/player/play", {}
+            return "PUT", "/me/player/play", on
+        if uri == LIKED:
+            raise ControlError("needs_web_session")
         single = uri.split(":")[1] in ("track", "episode")
-        return "PUT", "/me/player/play", {"json": {"uris": [uri]} if single else {"context_uri": uri}}
+        body: dict[str, Any] = {"uris": [uri]} if single else {"context_uri": uri}
+        if args.get("track"):
+            body["offset"] = {"uri": args["track"]}
+        if args.get("position_ms"):
+            body["position_ms"] = args["position_ms"]
+        return "PUT", "/me/player/play", {"json": body, **on}
+    if action == "restart":
+        return "PUT", "/me/player/seek", {"params": {"position_ms": 0}}
     if action == "transfer":
         return "PUT", "/me/player", {"json": {"device_ids": [args["device"]]}}
     if action in ("next", "previous"):

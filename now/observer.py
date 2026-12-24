@@ -14,6 +14,9 @@ Both get the same changes for an always-on service (`_AlwaysOn`):
 It also keeps two values SpotAPI's parsed state drops, `artist_uri` and `context_description`, when a state carries
 them.
 
+A state names the current song on some devices only, and the upcoming ones never: they come as bare URIs. `Watcher`
+asks for all missing names in one question and keeps them, so the next song is already known when it starts.
+
 `Watcher` runs one account: signs in with the account's cookie, runs `Observer.start()` (which reconnects with backoff
 on network errors and HTTP 408/429/5xx), and handles what `start()` does not: an expired session (HTTP 401) waits
 for a new cookie, retried every EXPIRED_RETRY seconds, and other failures are retried with a growing pause.
@@ -29,16 +32,19 @@ import logging
 import time
 from functools import cache
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextvars import ContextVar
 from typing import Any, Protocol
 
 from spotapi import Account, AsyncClient, Catalogue, LoginExpired
 from spotapi.models.playback import Device
+from spotapi.operations import Operations
 from spotapi.status import PlayerStatus
 from spotapi.types import HTTPError
 
 from . import record as records
-from .controls import ControlError
+from .controls import LIKED, ControlError
+from .simple import simple, snake
 
 log = logging.getLogger("now")
 
@@ -48,7 +54,9 @@ ERROR_RETRY_MIN = 30  # first pause after another failure; doubles up to ERROR_R
 ERROR_RETRY_MAX = 30 * 60
 STABLE_AFTER = 600  # a connection that lasted this long resets the failure count
 QUEUE_SHOWN = 20
-DETAILS_CACHE = 64  # track URIs whose catalogue details are kept per account
+NAMES_KEPT = 300  # songs whose title, artist and cover are kept per account
+NAMES_ASKED = 50  # at most this many in one question
+AIM_KEPT = 10  # seconds a transfer's target gets the commands while Spotify's state still names another device
 
 
 class Hub(Protocol):
@@ -58,6 +66,7 @@ class Hub(Protocol):
     def on_idle(self, slot: int) -> None: ...
     def on_username(self, slot: int, username: str) -> None: ...
     def on_status(self, slot: int) -> None: ...
+    def on_player(self, slot: int) -> None: ...
     def on_secret(self, slot: int, secret: str) -> None: ...
 
 
@@ -179,12 +188,60 @@ def controller_class() -> type[Observer]:
     """Observer with SpotAPI's playback commands, for a service with a login."""
     from spotapi import Player
 
+    confirm: ContextVar[bool] = ContextVar("now_confirm", default=True)
+
     class Controller(_AlwaysOn, Player):
         """Reads and controls one account's player."""
 
         def __init__(self, session: Any, *, name: str = OBSERVER_NAME) -> None:
             super().__init__(session, name=name)
             self.extras = {}
+            self._aimed = 0.0
+
+        async def command(self, endpoint: str, *, wait: bool = True, timeout: float = 10, **arguments: Any) -> None:
+            self._settle()
+            await super().command(endpoint, wait=wait and confirm.get(), timeout=timeout, **arguments)
+
+        async def straight(self, name: str, *args: Any, **options: Any) -> None:
+            """One command, returning when Spotify has taken it and not when the device reports back.
+
+            Pause, resume, shuffle and repeat go without a look at the held state: SpotAPI skips a command the state
+            says is not needed, and right after another command that state is the old one."""
+            token = confirm.set(False)
+            try:
+                match name:
+                    case "pause" | "resume":
+                        await self.command(name)
+                    case "shuffle":
+                        await self.command("set_shuffling_context", value=args[0])
+                    case "repeat":
+                        await self.command("set_options", repeating_context=args[0] == "context", repeating_track=args[0] == "track")
+                    case _:
+                        await getattr(self, name)(*args, **options)
+            finally:
+                confirm.reset(token)
+
+        async def play_liked(self, username: str, track: str | None, position_ms: int) -> None:
+            """Liked Songs, a context SpotAPI's play() has no name for."""
+            uri = f"spotify:user:{username}:collection"
+            await self.command("play", context={"uri": uri, "url": "context://" + uri, "metadata": {}},
+                               play_origin={"feature_identifier": "spotapi", "referrer_identifier": "spotapi"},
+                               options={"initially_paused": False, "seek_to": position_ms, **({"skip_to": {"track_uri": track}} if track else {})})
+
+        async def transfer(self, device: Any, *, play: bool | None = None) -> None:
+            await super().transfer(device, play=play)
+            self._aimed = time.monotonic()
+
+        def _settle(self) -> None:
+            """Follow the active device again. SpotAPI keeps sending to a transfer's target for good, also after the
+            music was moved elsewhere from another app."""
+            active = self.state.active_device_id if self.state is not None else None
+            if self.target_device_id and (active == self.target_device_id or time.monotonic() - self._aimed > AIM_KEPT):
+                self.target_device_id = None
+
+        def _update_cluster(self, cluster: Mapping[str, Any]) -> None:
+            super()._update_cluster(cluster)
+            self._settle()
 
     return Controller  # type: ignore[return-value]
 
@@ -226,7 +283,7 @@ class Watcher:
         self._stopping = False
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
-        self._details: OrderedDict[str, tuple[str, str, str, str]] = OrderedDict()
+        self._names: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._logged: tuple[str, float] = ("", 0.0)
 
     @property
@@ -273,7 +330,7 @@ class Watcher:
                     observer = self._observer_cls(client, name=OBSERVER_NAME)
                     for name, listener in (("ready", self._ready), ("state_update", self._state), ("idle", self._idle),
                                            ("disconnect", self._disconnected), ("reconnect", self._reconnected),
-                                           ("error", self._error)):
+                                           ("devices_change", self._devices), ("error", self._error)):
                         observer.add_listener(listener, name)
                     self._observer = observer
                     if self._stopping:
@@ -334,14 +391,24 @@ class Watcher:
         observer = self._observer
         if observer is None or state is None:
             return
-        details = None
-        if state.track is not None and not (state.track.name and state.track.artist):
-            details = await self._track_details(observer, state.track.uri)
+        track, details = state.track, None
+        upcoming = [t.uri for t in state.next_tracks[:QUEUE_SHOWN] if not t.name]
+        if track is not None and not (track.name and track.artist):
+            if track.uri not in self._names:
+                await self._ask_names(observer, [track.uri, *upcoming])
+                if observer is not self._observer or (observer.state is not state and observer.state is not None):
+                    return  # a newer state came while asking; its own event reports it
+            details = _as_details(self._names.get(track.uri))
         made = records.build(state, observer.devices, observer.extras, slot=self.slot, label=self.label,
                              username=self.username, details=details)
         if made is not None and observer is self._observer:
             self._set("live")
             self._hub.on_record(self.slot, made)
+        if await self._ask_names(observer, upcoming):
+            self._hub.on_player(self.slot)
+
+    async def _devices(self, _devices: Any) -> None:
+        self._hub.on_player(self.slot)
 
     async def _idle(self) -> None:
         self._set("idle")
@@ -385,33 +452,64 @@ class Watcher:
             for d in observer.devices
             if d.id != observer.controller_id and not d.id.startswith("hobs_") and d.can_play
         ]
+        remaining = observer.sleep_timer_remaining
         return {
+            "uri": state.track.uri if state is not None and state.track is not None else "",
+            "context_uri": (state.context_uri or "") if state is not None else "",
             "shuffle": bool(state and state.shuffle),
             "repeat": state.repeat_mode if state is not None else "off",
             "devices": devices,
-            "queue": [{"title": t.name, "artist": t.artist, "uri": t.uri, "url": records.open_url(t.uri)}
-                      for t in (state.next_tracks if state is not None else ()) if t.name][:QUEUE_SHOWN],
+            "queue": [entry for t in (state.next_tracks if state is not None else ())[:QUEUE_SHOWN] if (entry := self._upcoming(t))["title"]],
+            "sleep_seconds": None if remaining is None else round(remaining),
         }
 
-    async def control(self, action: str, args: dict[str, Any]) -> None:
-        """Send one command. It is sent once: after a timeout Spotify may still carry it out."""
+    def _upcoming(self, track: Any) -> dict[str, Any]:
+        """One song of the queue. `queued` ones were added by hand; the others come from the album or playlist."""
+        known = self._names.get(track.uri) or {}
+        return {"uid": track.uid or "", "uri": track.uri, "url": records.open_url(track.uri), "title": track.name or known.get("title", ""),
+                "artist": track.artist or known.get("artist", ""), "cover": known.get("cover") or records.picture(track.image_url),
+                "duration_ms": track.duration_ms or known.get("duration_ms") or 0, "queued": track.provider == "queue"}
+
+    async def control(self, action: str, args: dict[str, Any], *, wait: bool = True) -> None:
+        """Send one command. It is sent once: after a timeout Spotify may still carry it out.
+
+        With `wait` it returns when the player shows the change, without when Spotify has taken the command. Changes
+        to the queue always wait: each one starts from the queue the last one left."""
         observer = self._ready_observer()
-        if action != "transfer" and (observer.state is None or not observer.state.active_device_id):
+        active = observer.state is not None and observer.state.active_device_id
+        if not active and action not in ("transfer", "sleep") and not args.get("device"):
             raise ControlError("no_active_device")
-        calls: dict[str, Callable[[], Awaitable[None]]] = {
-            "play": lambda: observer.play(args["uri"]) if "uri" in args else observer.resume(),
-            "pause": lambda: observer.pause(),
-            "next": lambda: observer.next(),
-            "previous": lambda: observer.previous(),
-            "seek": lambda: observer.seek(args["position_ms"]),
-            "volume": lambda: observer.volume(args["percent"]),
-            "shuffle": lambda: observer.shuffle(args["on"]),
-            "repeat": lambda: observer.repeat(args["mode"]),
-            "transfer": lambda: observer.transfer(args["device"]),
-            "queue": lambda: observer.add_to_queue(args["uri"]),
-        }
+
+        def send(name: str, *values: Any, **options: Any) -> Awaitable[None]:
+            return getattr(observer, name)(*values, **options) if wait else observer.straight(name, *values, **options)
+
         try:
-            await calls[action]()
+            match action:
+                case "play":
+                    await self._play(observer, args, send, active)
+                case "pause" | "toggle" | "next" | "previous" | "restart":
+                    await send(action)
+                case "seek":
+                    await send("seek", args["position_ms"])
+                case "volume":
+                    await send("volume", args["percent"])
+                case "shuffle":
+                    await send("shuffle", args["on"])
+                case "repeat":
+                    await send("repeat", args["mode"])
+                case "transfer":
+                    await send("transfer", args["device"])
+                case "queue":
+                    await send("add_to_queue", args["uri"])
+                case "clear-queue":
+                    await observer.clear_queue()
+                case "unqueue" | "arrange-queue":
+                    await observer.set_queue(_rearranged(observer.state.next_tracks, action, args["uids"]))
+                case "sleep":
+                    await observer.sleep_timer(args["seconds"] or None)
+                    self._hub.on_player(self.slot)
+        except ControlError:
+            raise
         except ValueError:
             raise ControlError("not_allowed_right_now") from None
         except TimeoutError:
@@ -420,22 +518,60 @@ class Watcher:
             log.info("slot %d: %s failed (%s)", self.slot, action, describe(error))
             raise ControlError("spotify_refused", 502) from None
 
-    async def _track_details(self, observer: Any, uri: str) -> tuple[str, str, str, str] | None:
-        if not uri.startswith("spotify:track:"):
-            return None
-        if uri in self._details:
-            self._details.move_to_end(uri)
-            return self._details[uri]
-        try:
-            async with self._catalogue_cls(observer.session) as catalogue:
-                details = records.details_fields(await catalogue.get_track(uri))
-        except Exception as error:
-            log.info("slot %d: no track details (%s)", self.slot, describe(error))
-            return None
-        self._details[uri] = details
-        if len(self._details) > DETAILS_CACHE:
-            self._details.popitem(last=False)
-        return details
+    async def _play(self, observer: Any, args: dict[str, Any], send: Callable[..., Awaitable[None]], active: Any) -> None:
+        device, uri = args.get("device"), args.get("uri")
+        if device and device != active:
+            await observer.transfer(device, play=uri is None)
+            if uri is None:
+                return
+        if uri is None:
+            await send("resume")
+        elif uri == LIKED:
+            if not self.username:
+                raise ControlError("not_allowed_right_now")
+            await send("play_liked", self.username, args.get("track"), args.get("position_ms", 0))
+        else:
+            await send("play", uri, position_ms=args.get("position_ms", 0), track=args.get("track"))
+
+    async def _ask_names(self, observer: Any, uris: Iterable[str]) -> bool:
+        """Fetch the title, artist and cover of songs and episodes not known yet, in one question per kind."""
+        wanted = [u for u in dict.fromkeys(uris) if u not in self._names]
+        found = False
+        for kind, operation, field in (("track", Operations.DECORATE_CONTEXT_TRACKS, "tracks"),
+                                       ("episode", Operations.DECORATE_CONTEXT_EPISODES_OR_CHAPTERS, "episodes")):
+            asked = [u for u in wanted if u.startswith(f"spotify:{kind}:")][:NAMES_ASKED]
+            if not asked:
+                continue
+            try:
+                async with self._catalogue_cls(observer.session) as catalogue:
+                    answer = snake(await catalogue.queries.query(operation, {"uris": asked}))
+            except Exception as error:
+                log.info("slot %d: no song names (%s)", self.slot, describe(error))
+                continue
+            for entry in answer.get(field) or []:
+                if isinstance(entry, dict) and entry.get("uri") and entry.get("name"):
+                    shown = simple(entry)
+                    by = ", ".join(a["name"] for a in shown.get("artists") or []) or (shown.get("show") or {}).get("title", "")
+                    self._names[entry["uri"]] = {"title": shown["title"], "artist": by, "cover": shown.get("cover") or "",
+                                                 "album": (shown.get("album") or {}).get("title", ""), "duration_ms": shown.get("duration_ms") or 0}
+                    found = True
+            while len(self._names) > NAMES_KEPT:
+                self._names.popitem(last=False)
+        return found
+
+
+def _as_details(known: dict[str, Any] | None) -> tuple[str, str, str, str] | None:
+    return None if known is None else (known["title"], known["artist"], known["album"], known["cover"])
+
+
+def _rearranged(upcoming: Iterable[Any], action: str, uids: list[str]) -> list[Any]:
+    """The upcoming songs without one of them, or with some of them first in a given order."""
+    tracks = list(upcoming)
+    by_uid = {t.uid: t for t in tracks if t.uid}
+    if any(uid not in by_uid for uid in uids):
+        raise ControlError("not_in_the_queue", 409)
+    rest = [t for t in tracks if t.uid not in uids]
+    return rest if action == "unqueue" else [by_uid[uid] for uid in uids] + rest
 
 
 async def close_quietly(client: Any) -> None:

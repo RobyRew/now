@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
@@ -10,7 +11,9 @@ import unittest
 import urllib.parse
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from spotapi.models.playback import PlayerState
 from starlette.testclient import TestClient
@@ -56,7 +59,11 @@ class WebCase(unittest.TestCase):
         auth = Auth(chosen, self.store, client_kwargs={"transport": self.provider.transport})
         self.hub = Hub(self.store, Sealer(chosen.key), controls=auth.enabled, sign_in=fake_sign_in, username_of=fake_username,
                        watcher_options={"observer_cls": FakeObserver}, transport=self.spotify.transport)
-        app = create_app(chosen, self.store, self.hub, auth, transport=self.spotify.transport, catalogue=Catalogue(FakeCatalogue))
+
+        async def embed(_: str) -> Any:
+            return SimpleNamespace(name="Midnight City", preview_url="https://p.scdn.co/mp3-preview/x")
+
+        app = create_app(chosen, self.store, self.hub, auth, transport=self.spotify.transport, catalogue=Catalogue(FakeCatalogue, embed=embed))
         return TestClient(app, base_url=base, follow_redirects=False)
 
     def with_password(self, **settings: Any) -> TestClient:
@@ -138,6 +145,31 @@ class ReadOnlyTest(WebCase):
             self.assertEqual((last.status_code, last.headers["retry-after"]), (429, "30"))
         with self.client(public_catalogue=False) as client:
             self.assertEqual(client.get("/api/search?q=x").json()["error"], "catalogue_off")
+
+    def test_more_of_the_catalogue(self) -> None:
+        with self.client() as client:
+            credits = client.get("/api/tracks/6GyFP1nfCDB8lbD2bG0Hq9/credits").json()["items"]
+            self.assertEqual((credits[0]["name"], credits[0]["role"]), ("Anthony Gonzalez", "Writer"))
+            self.assertEqual(client.get("/api/tracks/6GyFP1nfCDB8lbD2bG0Hq9/preview").json()["preview_url"], "https://p.scdn.co/mp3-preview/x")
+            chart = client.get("/api/charts").json()["items"][0]
+            self.assertTrue(chart["uri"].startswith("spotify:playlist:") and chart["title"])
+            self.assertEqual(client.get("/api/search?q=x&type=audiobook,user").json(), {"audiobook": [], "user": []})
+            self.assertEqual(client.get("/api/albums/6EB14IXV5oyOiItGBv7mtG/lyrics").status_code, 404)
+            top = client.get("/api/artists/63MQldklfxkjYDoUE4Tppz/top-tracks").json()["items"][0]
+            self.assertEqual((top["cover"], top["artists"][0]["name"], top["plays"]), ("https://i.scdn.co/image/c", "Band", 1627572644))
+
+    def test_the_catalogue_opens_before_the_first_question(self) -> None:
+        async def ask() -> None:
+            FakeCatalogue.opened = 0
+            shelf = Catalogue(FakeCatalogue)
+            await shelf.warm()
+            await shelf.warm()
+            self.assertEqual(FakeCatalogue.opened, 1)
+            await shelf.search("midnight", ["track"], 5)
+            self.assertEqual(FakeCatalogue.opened, 1)
+            await shelf.close()
+
+        asyncio.run(ask())
 
     def test_events_start_with_the_answer(self) -> None:
         import asyncio
@@ -264,6 +296,120 @@ class PlayerTest(WebCase):
             self.assertEqual(client.post("/api/player/pause").status_code, 403)
             self.assertEqual(client.post("/api/player/pause", headers={"origin": "https://evil.test"}).status_code, 403)
             self.assertEqual(client.post("/api/player/pause", headers=SAME).status_code, 200)
+
+    def test_commands_for_the_page(self) -> None:
+        with self.with_password() as client:
+            self.sign_in(client)
+            client.post("/admin/api/accounts", json={"sp_dc": GOOD}, headers=SAME)
+            observer = self.play(client)
+            for action, body, sent in (
+                ("pause", None, ("pause",)), ("restart", None, ("restart",)), ("clear-queue", None, ("clear_queue",)), ("sleep", {"seconds": 600}, ("sleep_timer", 600)),
+                ("sleep", {"seconds": 0}, ("sleep_timer", None)),
+                ("play", {"uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M", "track": "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9"},
+                 ("play", "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M", {"track": "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9"})),
+                ("play", {"uri": "https://open.spotify.com/collection/tracks"}, ("play_liked", "cosmin", None, 0)),
+            ):
+                answer = client.post(f"/api/player/{action}?wait=0", headers=SAME, **({"json": body} if body else {}))
+                self.assertEqual((answer.status_code, observer.sent[-1]), (200, sent), action)
+            self.assertEqual(observer.unconfirmed, ["pause", "restart", "play", "play_liked"])
+            client.post("/api/player/play", json={"uri": "spotify:album:6EB14IXV5oyOiItGBv7mtG", "device": "d" * 40}, headers=SAME)
+            self.assertEqual(observer.sent[-2:], [("transfer", "d" * 40), ("play", "spotify:album:6EB14IXV5oyOiItGBv7mtG")])
+            for action, body in (("play", {"uri": "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9", "track": "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9"}), ("sleep", {"seconds": -1}),
+                                 ("unqueue", {}), ("arrange-queue", {"uids": "abc"}), ("arrange-queue", {"uids": ["a b"]})):
+                self.assertEqual(client.post(f"/api/player/{action}", json=body, headers=SAME).status_code, 400, (action, body))
+
+    def test_the_player_stream_ends_with_its_token(self) -> None:
+        import asyncio
+
+        client = self.with_password()
+        token = self.store.add_token("page", "read")
+        chunks: list[str] = []
+
+        async def listen() -> None:
+            async def send(message: Any) -> None:
+                if message["type"] == "http.response.body" and message.get("body"):
+                    chunks.append(message["body"].decode())
+
+            async def receive() -> Any:
+                await asyncio.sleep(30)
+
+            scope = {"type": "http", "method": "GET", "path": "/api/player/events", "raw_path": b"/api/player/events", "query_string": b"",
+                     "headers": [(b"authorization", f"Bearer {token}".encode())], "scheme": "https", "server": ("now.test", 443), "client": ("x", 1),
+                     "http_version": "1.1", "root_path": ""}
+            running = asyncio.create_task(client.app(scope, receive, send))
+            while len(chunks) < 2:
+                await asyncio.sleep(0.01)
+            for row in self.store.tokens():
+                self.store.delete_token(row["id"])
+            self.hub.on_player(1)
+            await asyncio.wait_for(running, 5)
+
+        with mock.patch("now.hub.HEARTBEAT", 0.05):
+            asyncio.run(listen())
+        self.assertEqual(chunks[:2], ['retry: 3000\n\nevent: problem\ndata: "no_account"\n\n', "event: accounts\ndata: []\n\n"])
+        self.assertEqual(self.hub._watching, set())
+
+    def test_playlists_and_library(self) -> None:
+        """Spotify's answers in their own shape, as read from a real account."""
+        cover = {"items": [{"sources": [{"url": "https://i.scdn.co/image/p"}]}]}
+        entry = {"__typename": "Playlist", "uri": "spotify:playlist:p1", "name": "Mine", "images": cover, "ownerV2": {"data": {"name": "Cosmin", "username": "cosmin"}},
+                 "currentUserCapabilities": {"canEditItems": True, "canEditMetadata": False}}
+        song = {"__typename": "Track", "uri": "spotify:track:t1", "name": "Teardrop", "artists": {"items": [{"uri": "spotify:artist:a", "profile": {"name": "Massive Attack"}}]},
+                "trackDuration": {"totalMilliseconds": 330_000}, "albumOfTrack": {"name": "Mezzanine", "uri": "spotify:album:m", "coverArt": {"sources": [{"url": "https://i.scdn.co/image/m", "width": 300}]}}}
+        answers: dict[str, Any] = {
+            "libraryV3": {"me": {"libraryV3": {"totalCount": 3, "availableFilters": [{"id": "Playlists"}], "items": [
+                {"item": {"_uri": "spotify:collection:tracks", "data": {"__typename": "PseudoPlaylist", "name": "Liked Songs", "count": 7, "image": {"sources": [{"url": "https://i.scdn.co/image/l"}]}}}},
+                {"item": {"_uri": "spotify:user:cosmin:folder:f1", "data": {"__typename": "Folder", "name": "Car", "playlistCount": 2}}},
+                {"addedAt": {"isoString": "2026-01-01T00:00:00Z"}, "pinned": True, "item": {"_uri": "spotify:playlist:p1", "data": entry}}]}}},
+            "fetchPlaylist": {"playlistV2": {**entry, "content": {"totalCount": 9, "items": [
+                {"uid": "u1", "addedAt": {"isoString": "2026-01-02T00:00:00Z"}, "itemV2": {"data": song}}, {"uid": "u2", "itemV2": {"data": {"__typename": "NotFound"}}}]}}},
+            "fetchLibraryTracks": {"me": {"library": {"tracks": {"totalCount": 1, "items": [{"addedAt": {"isoString": "2026-01-03T00:00:00Z"},
+                                                                                             "track": {"_uri": "spotify:track:t1", "data": {k: v for k, v in song.items() if k != "uri"}}}]}}}},
+        }
+        asked: list[dict[str, Any]] = []
+
+        class Shelf:
+            def __init__(self, _: Any) -> None:
+                self.queries = self
+
+            async def pathfinder_query(self, variables: dict[str, Any], operation: Any) -> dict[str, Any]:
+                asked.append(variables)
+                return answers[str(operation.value)]
+
+            async def add(self, uris: list[str]) -> None:
+                asked.append({"add": uris})
+
+            async def contains(self, uris: list[str]) -> tuple[bool, ...]:
+                return tuple(uri.startswith("spotify:track") for uri in uris)
+
+        with mock.patch("spotapi.Library", Shelf), self.with_password() as client:
+            self.sign_in(client)
+            client.post("/admin/api/accounts", json={"sp_dc": GOOD}, headers=SAME)
+            found = client.get("/api/me/library?q=a&filter=Playlists&order=name").json()
+            self.assertEqual([(i["kind"], i["title"], i.get("tracks"), i["can_edit"], i["pinned"]) for i in found["items"]],
+                             [("liked", "Liked Songs", 7, False, False), ("folder", "Car", None, False, False), ("playlist", "Mine", None, True, True)])
+            self.assertEqual((found["items"][2]["cover"], found["items"][2]["owner"], found["total"], found["filters"]), ("https://i.scdn.co/image/p", "Cosmin", 3, ["Playlists"]))
+            self.assertEqual((asked[-1]["textFilter"], asked[-1]["filters"], asked[-1]["order"], asked[-1]["flatten"]), ("a", ["Playlists"], "Alphabetical", False))
+            client.get("/api/me/playlists")
+            self.assertEqual((asked[-1]["filters"], asked[-1]["flatten"]), (["Playlists"], True))
+            playlist = client.get("/api/me/playlists/37i9dQZF1DXcBWIGoYBM5M?offset=50").json()
+            self.assertEqual((playlist["title"], playlist["can_edit"], playlist["can_rename"], playlist["total"], asked[-1]["offset"]), ("Mine", True, False, 9, 50))
+            self.assertEqual([(i["uid"], i["title"], i["artists"][0]["name"], i["duration_ms"], i["cover"]) for i in playlist["items"]],
+                             [("u1", "Teardrop", "Massive Attack", 330_000, "https://i.scdn.co/image/m")])
+            likes = client.get("/api/me/liked").json()
+            self.assertEqual((likes["total"], likes["items"][0]["uri"], likes["items"][0]["added_at"]), (1, "spotify:track:t1", "2026-01-03T00:00:00Z"))
+            album, track = "spotify:album:6EB14IXV5oyOiItGBv7mtG", "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9"
+            self.assertEqual(client.get(f"/api/me/saved?uris={album},{track}").json()["saved"], {album: False, track: True})
+            self.assertEqual(client.put("/api/me/library", json={"uris": [album]}, headers=SAME).json(), {"ok": True})
+            self.assertEqual(asked[-1], {"add": [album]})
+            for method, path, body, code in (("GET", "/api/me/library?order=x", None, "invalid_order"), ("GET", "/api/me/playlists/no%20id", None, "invalid_uri"),
+                                             ("GET", "/api/me/saved", None, "invalid_uris"), ("POST", "/api/me/playlists", {"name": " "}, "name_required"),
+                                             ("PATCH", "/api/me/playlists/37i9dQZF1DXcBWIGoYBM5M", {}, "nothing_to_change"),
+                                             ("DELETE", "/api/me/playlists/37i9dQZF1DXcBWIGoYBM5M/tracks", {"uids": ["a b"]}, "invalid_uids"),
+                                             ("PUT", "/api/me/lyrics/abc", {}, "not_found")):
+                answer = client.request(method, path, json=body, headers=SAME) if body is not None else client.get(path)
+                self.assertEqual(answer.json().get("error"), code, (method, path))
+            self.assertEqual(client.delete("/api/me/playlists/37i9dQZF1DXcBWIGoYBM5M").json()["error"], "cross_origin")
 
     def test_library_checks(self) -> None:
         with self.with_password() as client:

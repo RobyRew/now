@@ -23,6 +23,7 @@ LABEL_MAX = 40
 SYNC_EVERY = 2.0  # seconds between looks at the file, for what the `now` command changed
 HEARTBEAT = 25.0  # seconds of silence after which a live listener hears something, so proxies keep it open
 LISTENERS_MAX = 200
+WATCHING_MAX = 30
 _SP_DC = re.compile(r"[A-Za-z0-9_\-]{20,1000}")
 
 
@@ -53,9 +54,9 @@ def cookie_from(text: str) -> str | None:
     return f"sp_dc={value}" if _SP_DC.fullmatch(value) else None
 
 
-def clean_label(text: str) -> str:
-    """A name for the website: printable, single-line, at most LABEL_MAX characters."""
-    return " ".join("".join(c for c in (text or "") if c.isprintable()).split())[:LABEL_MAX]
+def clean_label(text: str, most: int = LABEL_MAX) -> str:
+    """A name for the website or a playlist: printable, single-line, at most `most` characters."""
+    return " ".join("".join(c for c in (text or "") if c.isprintable()).split())[:most]
 
 
 class Hub:
@@ -88,6 +89,7 @@ class Hub:
         self._locked: set[int] = set()  # accounts whose login no configured key opens
         self._lock = asyncio.Lock()
         self._listeners: set[asyncio.Event] = set()
+        self._watching: set[asyncio.Event] = set()  # player pages, counted apart from the public listeners
         self._sync_task: asyncio.Task[None] | None = None
 
     # ── lifecycle ───────────────────────────────────────────────────────────
@@ -251,16 +253,24 @@ class Hub:
         finally:
             self._listeners.discard(changed)
 
-    def _position_key(self) -> float:
-        """Where the shown track started, in wall-clock terms: a seek moves it, playing on does not."""
-        pick = self._pick(self._clock())
-        if pick is None or not pick[1]["playing"]:
+    def _position_key(self, slot: int | None = None) -> float:
+        """Where the shown track (or one account's) started, in wall-clock terms: a seek moves it, playing on does not.
+        For a paused one, its position."""
+        now = self._clock()
+        if slot is None:
+            pick = self._pick(now)
+            if pick is None or not pick[1]["playing"]:
+                return 0
+            slot = pick[0]
+        record = self._records.get(slot)
+        if record is None:
             return 0
-        record = self._records[pick[0]]
+        if not records.shown(record, now)["playing"]:
+            return -record.position_ms
         return round((record.seen - record.position_ms / 1000 / record.speed) / 3)
 
     def _changed(self) -> None:
-        for listener in self._listeners:
+        for listener in (*self._listeners, *self._watching):
             listener.set()
 
     # ── accounts ────────────────────────────────────────────────────────────
@@ -366,10 +376,47 @@ class Hub:
         view = records.shown(record, self._clock()) if record else None
         return {"account": watcher.slot, "name": watcher.label or watcher.username, "now": view, **state}
 
-    async def control(self, action: str, args: dict[str, Any], account: int | None = None) -> int:
+    async def player_updates(self, account: int | None = None) -> AsyncIterator[tuple[str, Any] | None]:
+        """What the player page shows, at once and then on every change: ("player", player()) or its ControlError as
+        ("problem", code), and ("accounts", accounts()). None after HEARTBEAT seconds without a change."""
+        if len(self._watching) >= WATCHING_MAX:
+            raise Full("listeners")
+        changed = asyncio.Event()
+        self._watching.add(changed)
+        try:
+            shown: list[Any] = [None, None]
+            while True:
+                changed.clear()
+                state: Any
+                key: Any
+                name = "player"
+                try:
+                    state = await self.player(account)
+                    # As in updates(): the position moves by itself, a seek is a change.
+                    key = {**state, "now": state["now"] and {**state["now"], "progress_ms": 0}, "sleep_seconds": state["sleep_seconds"] is not None,
+                           "from": self._position_key(state["account"])}
+                except ControlError as error:
+                    name, state = "problem", error.code
+                    key = state
+                accounts = self.accounts()
+                before, shown = shown, [key, accounts]
+                if before[0] != key:
+                    yield name, state
+                if before[1] != accounts:
+                    yield "accounts", accounts
+                if before == shown:
+                    yield None
+                try:
+                    await asyncio.wait_for(changed.wait(), HEARTBEAT)
+                except TimeoutError:
+                    pass
+        finally:
+            self._watching.discard(changed)
+
+    async def control(self, action: str, args: dict[str, Any], account: int | None = None, *, wait: bool = True) -> int:
         """Send one command; the account it went to."""
         watcher = self._target(account)
-        await watcher.control(action, args)
+        await watcher.control(action, args, wait=wait)
         log.info("slot %d: %s", watcher.slot, action)
         return watcher.slot
 
@@ -413,6 +460,11 @@ class Hub:
 
     def on_status(self, slot: int) -> None:
         self._changed()
+
+    def on_player(self, slot: int) -> None:
+        """Something only the player page shows: a device, a volume, the names in the queue, the sleep timer."""
+        for listener in self._watching:
+            listener.set()
 
 
 async def check_session(cookie: str, sign_in: Callable[[str], Awaitable[Any]] = watching.sign_in,

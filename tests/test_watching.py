@@ -20,7 +20,7 @@ from now.crypto import Sealer
 from now.controls import ControlError
 from now.hub import Hub, SessionCheckFailed, SessionRefused, cookie_from
 from now.store import Row, Store
-from tests.fakes import (EXPIRED, FLAKY, GOOD, LEAKY, FakeClient, FakeObserver, cluster, fake_sign_in, fake_username,
+from tests.fakes import (EXPIRED, FLAKY, GOOD, LEAKY, FakeClient, FakeNames, FakeObserver, cluster, fake_sign_in, fake_username,
                          idle_cluster, until)
 
 
@@ -70,6 +70,42 @@ class ObserverOverridesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(observer.state)
         self.assertTrue(observer._snapshot.is_set())
 
+    async def test_a_quick_command_does_not_trust_the_held_state(self) -> None:
+        """On SpotAPI's own Player, with only its request to Spotify replaced."""
+        import spotapi
+
+        sent: list[tuple[str, bool, dict[str, Any]]] = []
+
+        async def command(_: Any, endpoint: str, *, wait: bool, timeout: float, **arguments: Any) -> None:
+            sent.append((endpoint, wait, arguments))
+
+        player: Any = watching.controller_class()(FakeClient("sp_dc=" + GOOD))
+        player._update_cluster(cluster(playing=True, paused=True))
+        with mock.patch.object(spotapi.Player, "command", command), mock.patch.object(spotapi.Player, "_route", lambda *_: "https://spotify.test"):
+            await player.pause()  # the state says paused, so SpotAPI sends nothing
+            self.assertEqual(sent, [])
+            await player.straight("pause")
+            await player.straight("repeat", "track")
+            await player.straight("next")
+            await player.next()
+            await player.play_liked("cosmin", "spotify:track:x", 0)
+        self.assertEqual([s[:2] for s in sent], [("pause", False), ("set_options", False), ("skip_next", False), ("skip_next", True), ("play", True)])
+        self.assertEqual((sent[1][2], sent[-1][2]["context"]["uri"], sent[-1][2]["options"]["skip_to"]),
+                         ({"repeating_context": False, "repeating_track": True}, "spotify:user:cosmin:collection", {"track_uri": "spotify:track:x"}))
+
+    async def test_commands_follow_the_music_after_a_transfer(self) -> None:
+        player: Any = watching.controller_class()(FakeClient("sp_dc=" + GOOD))
+        stamp = int(time.time() * 1000)
+        player._update_cluster(cluster(stamp_ms=stamp))
+        player.target_device_id, player._aimed = "kitchen", time.monotonic()
+        player._update_cluster(cluster(stamp_ms=stamp + 1, title="b"))
+        self.assertEqual(player.target_device_id, "kitchen")  # Spotify still names the old device
+        player._update_cluster(cluster(stamp_ms=stamp + 2, device="kitchen"))
+        self.assertIsNone(player.target_device_id)
+        player.target_device_id, player._aimed = "kitchen", time.monotonic() - 60  # moved on from another app long since
+        player._update_cluster(cluster(stamp_ms=stamp + 3))
+        self.assertIsNone(player.target_device_id)
+
     async def test_no_first_state_keeps_the_connection(self) -> None:
         observer = self.make()
         started = time.monotonic()
@@ -100,6 +136,18 @@ class FakeHub:
 
     def on_secret(self, slot: int, secret: str) -> None:
         pass
+
+    def on_player(self, slot: int) -> None:
+        self.player_changes = getattr(self, "player_changes", 0) + 1
+
+
+def nameless(current: str, *upcoming: str) -> dict[str, Any]:
+    """A cluster as Spotify sends it for most devices: URIs, and no names."""
+    raw = cluster(track=current)
+    raw["player_state"]["track"]["metadata"] = {}
+    raw["player_state"]["next_tracks"] = [{"uri": uri, "uid": f"uid{i}", "provider": "queue" if i == 0 else "context", "metadata": {}}
+                                          for i, uri in enumerate(upcoming)]
+    return raw
 
 
 def capture_logs() -> io.StringIO:
@@ -144,6 +192,47 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         await watcher.stop()
         self.assertEqual(watcher.status, "stopped")
         self.assertTrue(FakeClient.instances[0].closed)
+
+    async def test_songs_without_names_are_asked_for_once_and_together(self) -> None:
+        from spotapi.models.playback import PlayerState
+
+        hub, FakeNames.asked = FakeHub(), []
+        watcher = watching.Watcher(2, "sp_dc=" + GOOD, hub, sign_in=fake_sign_in, username_of=fake_username, observer_cls=FakeObserver, catalogue_cls=FakeNames)
+        watcher.start()
+        await until(lambda: FakeObserver.instances and watcher.status == "idle")
+        observer = FakeObserver.instances[0]
+        one, two, three = (f"spotify:track:{n}" for n in (1, 2, 3))
+        observer.state = PlayerState.from_cluster(nameless(one, two, three))
+        await observer.emit("state_update", None, observer.state)
+        self.assertEqual((hub.records[-1][1].fields["title"], FakeNames.asked), ("Song 1", [[one, two, three]]))
+        queue = (await watcher.player())["queue"]
+        self.assertEqual([(q["uid"], q["title"], q["artist"], q["cover"], q["queued"]) for q in queue],
+                         [("uid0", "Song 2", "Band", "https://i.scdn.co/image/c", True), ("uid1", "Song 3", "Band", "https://i.scdn.co/image/c", False)])
+        # The next song is known already: its record is there without another question.
+        observer.state = PlayerState.from_cluster(nameless(two, three))
+        await observer.emit("state_update", None, observer.state)
+        self.assertEqual((hub.records[-1][1].fields["title"], len(FakeNames.asked)), ("Song 2", 1))
+        await observer.emit("devices_change", ())
+        self.assertEqual(hub.player_changes, 1)
+        await watcher.stop()
+
+    async def test_the_queue_is_rearranged_by_place(self) -> None:
+        from spotapi.models.playback import PlayerState
+
+        watcher = self.watcher(GOOD, FakeHub())
+        watcher.start()
+        await until(lambda: FakeObserver.instances and watcher.status == "idle")
+        observer = FakeObserver.instances[0]
+        observer.state = PlayerState.from_cluster(nameless("spotify:track:1", "spotify:track:2", "spotify:track:2", "spotify:track:3"))
+        for action, uids, left in (("unqueue", ["uid1"], ["uid0", "uid2"]), ("arrange-queue", ["uid2", "uid0"], ["uid2", "uid0", "uid1"])):
+            await watcher.control(action, {"uids": uids}, wait=False)
+            name, tracks = observer.sent[-1]
+            self.assertEqual((name, [t.uid for t in tracks]), ("set_queue", left))
+        self.assertEqual(observer.unconfirmed, [])  # each change starts from the queue the last one left
+        with self.assertRaises(ControlError) as caught:
+            await watcher.control("unqueue", {"uids": ["gone"]})
+        self.assertEqual(caught.exception.code, "not_in_the_queue")
+        await watcher.stop()
 
     async def test_expired_session_waits_and_retries(self) -> None:
         hub = FakeHub()
@@ -316,6 +405,34 @@ class HubTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await anext(updates))
         await updates.aclose()  # type: ignore[attr-defined]
         self.assertEqual(hub._listeners, set())
+
+    async def test_player_updates_tell_what_the_page_shows(self) -> None:
+        from spotapi.models.playback import PlayerState
+
+        hub = self.hub()
+        updates = hub.player_updates()
+        self.assertEqual([await anext(updates), await anext(updates)], [("problem", "no_account"), ("accounts", [])])
+        await hub.add(GOOD)
+        await until(lambda: hub._watchers[1].connected)
+        observer, raw = FakeObserver.instances[0], cluster()
+        observer.state, observer.devices = PlayerState.from_cluster(raw), watching.devices_of(raw)
+        await observer.emit("state_update", None, observer.state)
+        seen: dict[str, Any] = {}
+        while not (seen.get("player") and seen.get("accounts") and seen["accounts"][0]["last"]):
+            if (update := await asyncio.wait_for(anext(updates), 2)) is not None:
+                seen[update[0]] = update[1]
+        self.assertEqual((seen["player"]["now"]["title"], seen["player"]["devices"][0]["volume"], seen["accounts"][0]["name"]), ("Midnight City", 100, "cosmin"))
+        # A volume changed on the phone: nothing /api/events would tell, but the player page shows it.
+        raw["devices"]["dev1"]["volume"] = 0
+        observer.devices = watching.devices_of(raw)
+        await observer.emit("devices_change", observer.devices)
+        name, answer = await asyncio.wait_for(anext(updates), 2)  # type: ignore[misc]
+        self.assertEqual((name, answer["devices"][0]["volume"]), ("player", 0))
+        with mock.patch("now.hub.HEARTBEAT", 0.01):
+            self.assertIsNone(await anext(updates))
+        await updates.aclose()  # type: ignore[attr-defined]
+        self.assertEqual(hub._watching, set())
+        await hub.close()
 
     async def test_commands_go_to_the_shown_account(self) -> None:
         from spotapi.models.playback import PlayerState

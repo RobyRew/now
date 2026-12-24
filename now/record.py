@@ -81,6 +81,12 @@ def open_url(uri: str | None) -> str:
     return ""
 
 
+def picture(url: str | None) -> str:
+    """The https address of a cover; Connect states name one as spotify:image:ID."""
+    url = url or ""
+    return f"https://i.scdn.co/image/{url.rsplit(':', 1)[-1]}" if url.startswith("spotify:image:") else url
+
+
 def context_of(uri: str | None, album: str, description: str = "") -> tuple[str, str, str]:
     """What the song plays from, as (kind, name, url). The Connect state names the album; other contexts get a kind,
     and their own name when the state carries one (`description`)."""
@@ -128,7 +134,7 @@ def build(state: Any, devices: Any, extras: dict[str, str], *, slot: int, label:
     track = getattr(state, "track", None)
     if track is None:
         return None
-    title, artist, album, cover = track.name, track.artist, track.album, track.image_url or ""
+    title, artist, album, cover = track.name, track.artist, track.album, picture(track.image_url)
     if details and not (title and artist):
         title, artist, album, cover = (new or old for new, old in zip(details, (title, artist, album, cover), strict=True))
     if not title:

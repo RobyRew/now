@@ -30,7 +30,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import __version__, card, controls, library, logs, openapi, webapi
+from . import __version__, card, catalogue as shelf, controls, library, logs, openapi, webapi
 from .auth import Auth
 from .catalogue import KINDS, LIMIT_MAX, LISTS, SEARCH_KINDS, Catalogue
 from .config import Settings
@@ -43,6 +43,7 @@ log = logging.getLogger("now")
 SESSION_SECONDS = 7 * 24 * 3600
 SPOTIFY_SIGNIN_SECONDS = 600
 BODY_MAX = 8192
+NAME_MAX, DESCRIPTION_MAX = 100, 300  # of a playlist
 SOURCE_URL = "https://github.com/RobyRew/now"
 CLIENT_ID_SETTING = "spotify_client_id"
 NO_STORE = {"cache-control": "no-store"}
@@ -425,7 +426,7 @@ def create_app(settings: Settings, store: Store, hub: Hub, auth: Auth, *, transp
 
         async def answer(request: Request) -> Response:
             if request.method == "OPTIONS":
-                return Response(status_code=204, headers={**PUBLIC, "access-control-allow-methods": "GET, POST, PUT, DELETE",
+                return Response(status_code=204, headers={**PUBLIC, "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE",
                                                           "access-control-allow-headers": "authorization, content-type",
                                                           "access-control-max-age": "600"})
             try:
@@ -461,6 +462,8 @@ def create_app(settings: Settings, store: Store, hub: Hub, auth: Auth, *, transp
         group, id, name = request.path_params["group"], request.path_params["id"], request.path_params.get("name")
         if name is None:
             return JSONResponse(await shelves.entity(group, id, full=request.query_params.get("full") == "1"), headers=PUBLIC)
+        if (group, name) == ("tracks", "preview"):
+            return JSONResponse(await shelves.preview(id), headers=PUBLIC)
         if (group, name) not in LISTS:
             return problem(404, "not_found")
         return JSONResponse({"items": await shelves.listing(group, id, name, limits(request, 50, LIMIT_MAX)[0])}, headers=PUBLIC)
@@ -472,41 +475,96 @@ def create_app(settings: Settings, store: Store, hub: Hub, auth: Auth, *, transp
         _, kind, id = controls.uri_of(request.query_params.get("url")).split(":")
         return JSONResponse(await shelves.entity(f"{kind}s", id), headers=PUBLIC)
 
+    async def charts(request: Request) -> Response:
+        if (refusal := may_browse(request)) is not None:
+            return refusal
+        return JSONResponse({"items": shelf.charts()}, headers=PUBLIC)
+
     # ── an account's own things ─────────────────────────────────────────────
 
+    def words(request: Request, name: str, most: int = 200) -> str:
+        value = " ".join(request.query_params.get(name, "").split())
+        if len(value) > most or not value.isprintable():
+            raise controls.ControlError(f"invalid_{name}", 400)
+        return value
+
+    async def accounts(request: Request) -> Response:
+        return may(request, "read") or JSONResponse({"accounts": hub.accounts()}, headers=PUBLIC)
+
     async def me(request: Request) -> Response:
-        """GET /api/me lists the accounts; /api/me/{what} reads one account's things or changes them."""
-        what, id = request.path_params.get("what"), request.path_params.get("id")
-        change = request.method != "GET"
-        if (refusal := may(request, "control" if change else "read")) is not None:
+        """GET /api/me/{what}[/{id}[/tracks]]: one account's things."""
+        if (refusal := may(request, "read")) is not None:
             return refusal
-        if what is None:
-            return JSONResponse({"accounts": hub.accounts()}, headers=PUBLIC)
         client = hub.session(account_of(request))
-        if not change:
-            limit, offset = limits(request, 50, 100)
-            match what:
-                case "liked":
-                    return JSONResponse({"items": await library.liked(client, limit, offset)}, headers=PUBLIC)
-                case "library":
-                    return JSONResponse(await library.library(client, limit, offset), headers=PUBLIC)
-                case "top":
-                    return JSONResponse(await library.top(client, request.query_params.get("period", "month"), limit), headers=PUBLIC)
-                case "recent":
-                    return JSONResponse({"items": await library.recent(client, limit)}, headers=PUBLIC)
-            return problem(404, "not_found")
-        body = await json_body(request)
+        (limit, offset), id = limits(request, 50, 100), request.path_params.get("id", "")
+        found: Any
+        match (request.path_params["what"], bool(id), request.path_params.get("part", "")):
+            case ("library", False, ""):
+                filters = [f for f in (words(request, "filter"),) if f]
+                folder = words(request, "folder") or None
+                found = await library.library(client, limit, offset, words=words(request, "q"), filters=filters, folder=folder,
+                                              order=request.query_params.get("order", "recent"))
+            case ("playlists", False, ""):
+                found = await library.library(client, limit, offset, words=words(request, "q"), filters=["Playlists"], flat=True,
+                                              order=request.query_params.get("order", "recent"))
+            case ("playlists", True, ""):
+                found = await library.playlist(client, id, limit, offset)
+            case ("playlists", True, "recommended"):
+                found = {"items": await library.recommended(client, id, limit)}
+            case ("liked", False, ""):
+                found = await library.liked(client, limit, offset)
+            case ("saved", False, ""):
+                found = {"saved": await library.saved(client, library.uris_in({"uris": request.query_params.get("uris", "").split(",")}))}
+            case ("lyrics", True, ""):
+                found = await library.lyrics(client, id)
+            case ("transcript", True, ""):
+                found = await library.transcript(client, id)
+            case ("top", False, ""):
+                found = await library.top(client, request.query_params.get("period", "month"), limit)
+            case ("recent", False, ""):
+                found = {"items": await library.recent(client, limit)}
+            case _:
+                return problem(404, "not_found")
+        return JSONResponse(found, headers=PUBLIC)
+
+    async def change_me(request: Request) -> Response:
+        """PUT, POST, PATCH and DELETE on the same addresses."""
+        if (refusal := may(request, "control")) is not None:
+            return refusal
+        client, id = hub.session(account_of(request)), request.path_params.get("id", "")
+        body = await json_body(request) if request.headers.get("content-type") else {}
         if body is None:
             return problem(400, "json_body_required")
-        if what == "liked" and request.method in ("PUT", "DELETE"):
-            await library.set_liked(client, library.track_uris(body), request.method == "PUT")
-        elif what == "playlists" and id is not None and request.method in ("POST", "DELETE"):
-            await library.change_playlist(client, id, library.track_uris(body), request.method == "POST")
-        elif what == "playlists" and id is None and request.method == "POST":
-            name = clean_label(str(body.get("name") or ""))
-            return JSONResponse(await library.create_playlist(client, name), headers=PUBLIC) if name else problem(400, "name_required")
-        else:
-            return problem(404, "not_found")
+        on = request.method == "PUT"
+        match (request.path_params["what"], bool(id), request.path_params.get("part", ""), request.method):
+            case ("liked", False, "", "PUT" | "DELETE"):
+                await library.save(client, library.uris_in(body, "track", "episode"), on)
+            case ("library", False, "", "PUT" | "DELETE"):
+                await library.save(client, library.uris_in(body), on)
+            case ("pins", False, "", "PUT" | "DELETE"):
+                await library.pin(client, controls.uri_of(body.get("uri")), on)
+            case ("playlists", False, "", "POST"):
+                name = clean_label(str(body.get("name") or ""), NAME_MAX)
+                if not name:
+                    return problem(400, "name_required")
+                return JSONResponse(await library.create_playlist(client, name, clean_label(str(body.get("description") or ""), DESCRIPTION_MAX)), headers=PUBLIC)
+            case ("playlists", True, "", "PATCH"):
+                name = clean_label(str(body["name"]), NAME_MAX) if body.get("name") is not None else None
+                about = clean_label(str(body["description"]), DESCRIPTION_MAX) if body.get("description") is not None else None
+                shown = body.get("on_profile")
+                if name == "" or (shown is not None and type(shown) is not bool) or (name, about, shown) == (None, None, None):
+                    return problem(400, "nothing_to_change")
+                await library.edit_playlist(client, id, name, about, shown)
+            case ("playlists", True, "", "DELETE"):
+                await library.drop_playlist(client, id)
+            case ("playlists", True, "tracks", "POST"):
+                await library.add_to_playlist(client, id, library.uris_in(body, "track"))
+            case ("playlists", True, "tracks", "DELETE"):
+                await library.take_from_playlist(client, id, body)
+            case ("playlists", True, "tracks", "PUT"):
+                await library.move_in_playlist(client, id, body)
+            case _:
+                return problem(404, "not_found")
         return JSONResponse({"ok": True}, headers=PUBLIC)
 
     async def player(request: Request) -> Response:
@@ -519,8 +577,34 @@ def create_app(settings: Settings, store: Store, hub: Hub, auth: Auth, *, transp
         body = await json_body(request) if request.headers.get("content-type") else {}
         if body is None:
             return problem(400, "json_body_required")
-        sent_to = await hub.control(action, controls.arguments(action, body), account_of(request))
+        sent_to = await hub.control(action, controls.arguments(action, body), account_of(request), wait=request.query_params.get("wait") != "0")
         return JSONResponse({"ok": True, "action": action, "account": sent_to}, headers=PUBLIC)
+
+    async def player_events(request: Request) -> Response:
+        """The player pushed on every change, for as long as the caller may read it."""
+        if (refusal := may(request, "read")) is not None:
+            return refusal
+        updates = hub.player_updates(account_of(request))
+        try:
+            first = await anext(updates)
+        except Full:
+            return problem(503, "too_many_listeners")
+
+        async def stream() -> AsyncIterator[str]:
+            # Whoever watches the player searches next: the catalogue's connection is opened now and kept while they watch.
+            warming = asyncio.create_task(shelves.warm(), name="now-catalogue-warm")
+            try:
+                yield "retry: 3000\n\n" + _event(first)
+                async for update in updates:
+                    if may(request, "read") is not None:
+                        return
+                    if update is None and warming.done():
+                        warming = asyncio.create_task(shelves.warm(), name="now-catalogue-warm")
+                    yield _event(update)
+            finally:
+                await updates.aclose()  # type: ignore[attr-defined]
+
+        return StreamingResponse(stream(), media_type="text/event-stream", headers={**PUBLIC, "x-accel-buffering": "no"})
 
     # ── putting it together ─────────────────────────────────────────────────
 
@@ -550,6 +634,7 @@ def create_app(settings: Settings, store: Store, hub: Hub, auth: Auth, *, transp
         Route("/openapi.json", openapi_json),
         Route("/api/search", answering(search)),
         Route("/api/lookup", answering(lookup)),
+        Route("/api/charts", answering(charts)),
         *(Route(f"/api/{group}/{{id}}", answering(_named(entity, group))) for group in KINDS),
         *(Route(f"/api/{group}/{{id}}/{{name}}", answering(_named(entity, group))) for group in KINDS),
     ]
@@ -569,10 +654,11 @@ def create_app(settings: Settings, store: Store, hub: Hub, auth: Auth, *, transp
             Route("/admin/api/tokens/{token:int}", admin_only(delete_token), methods=["DELETE"]),
             Route("/admin/api/{rest:path}", no_such_api),
             Route("/api/player", answering(player), methods=["GET", "OPTIONS"]),
+            Route("/api/player/events", answering(player_events), methods=["GET", "OPTIONS"]),
             Route("/api/player/{action}", answering(player), methods=["POST", "OPTIONS"]),
-            Route("/api/me", answering(me), methods=["GET", "OPTIONS"]),
-            Route("/api/me/{what}", answering(me), methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"]),
-            Route("/api/me/{what}/{id}/tracks", answering(me), methods=["POST", "DELETE", "OPTIONS"]),
+            Route("/api/me", answering(accounts), methods=["GET", "OPTIONS"]),
+            *(Route(f"/api/me/{{what}}{rest}", answering(handler), methods=methods) for rest in ("", "/{id}", "/{id}/{part}")
+              for handler, methods in ((me, ["GET", "OPTIONS"]), (change_me, ["POST", "PUT", "PATCH", "DELETE"]))),
         ]
     else:
         routes += [Route("/admin", no_such_page), Route("/admin/{rest:path}", no_such_page)]
@@ -582,6 +668,10 @@ def create_app(settings: Settings, store: Store, hub: Hub, auth: Auth, *, transp
     ]
     middleware = [Middleware(SecurityHeaders, settings=settings), Middleware(Sessions, settings=settings)]
     return Starlette(routes=routes, middleware=middleware, lifespan=lifespan, exception_handlers={Exception: failed})
+
+
+def _event(update: tuple[str, Any] | None) -> str:
+    return ": still here\n\n" if update is None else f"event: {update[0]}\ndata: {json.dumps(update[1])}\n\n"
 
 
 def _named(handler: Callable[[Request], Awaitable[Response]], group: str) -> Callable[[Request], Awaitable[Response]]:
